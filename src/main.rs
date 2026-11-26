@@ -1,17 +1,32 @@
 #![allow(dead_code)]
+#[macro_use]
+mod i18n;
 mod agps;
 mod app;
 mod assist;
+mod clock;
 mod config;
 mod gpsd;
 mod state;
+mod translations;
 mod ubx;
 
 use std::sync::{Arc, Mutex};
 
+/// Versió completa: la de packaging/version.sh si es compila amb ESTEL_VERSION, si no la de Cargo.toml.
+pub const VERSION: &str = match option_env!("ESTEL_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("estel-gps {VERSION}");
+        return Ok(());
+    }
     let mut cfg = config::Config::load();
+    i18n::apply(&cfg.language);
     // --direct[=/dev/ttyACM0] o --gpsd forcen el mode de connexió (sense desar-lo)
     for a in &args {
         if a == "--gpsd" {

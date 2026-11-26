@@ -73,7 +73,7 @@ impl Fix {
             (2, 2) => "2D + DGPS",
             (3, _) => "3D",
             (2, _) => "2D",
-            _ => "SENSE FIX",
+            _ => tr!("SENSE FIX"),
         }
     }
 }
@@ -176,6 +176,12 @@ pub struct State {
     pub agps_last: Option<DateTime<Local>>,
     pub agps_summary: String,
     pub almanac: Vec<crate::agps::Almanac>,
+    /// desfasament entre l'hora GPS i la del sistema
+    pub clock: crate::clock::ClockOffset,
+    /// s'està ajustant l'hora del sistema (diàleg de contrasenya obert)
+    pub clock_busy: bool,
+    /// ordre per ajustar l'hora a mà, si no s'ha pogut fer des de l'aplicació
+    pub clock_cmd: Option<String>,
 }
 
 impl State {
@@ -205,12 +211,15 @@ impl State {
         self.last_data = Some(Instant::now());
         if fix.has_fix() {
             let (lat, lon) = (fix.lat.unwrap(), fix.lon.unwrap());
+            if let Some(t) = &fix.time {
+                self.clock.add(t);
+            }
             if self.ttff.is_none() {
                 if let Some(t0) = self.ttff_start {
                     let d = t0.elapsed();
                     self.ttff = Some(d);
                     let lbl = self.ttff_label.clone();
-                    self.log(Level::Ok, format!("Primera posició ({lbl}) en {:.1} s", d.as_secs_f64()));
+                    self.log(Level::Ok, tr!("Primera posició ({}) en {:.1} s", lbl, d.as_secs_f64()));
                 }
             }
             self.survey.push_back((lat, lon, fix.alt_msl.unwrap_or(f64::NAN)));

@@ -12,7 +12,7 @@ const OMEGA_E: f64 = 7.2921151467e-5;
 
 pub const YUMA_URL: &str = "https://www.navcen.uscg.gov/sites/default/files/gps/almanac/current_yuma.alm";
 pub const ASSISTNOW_URL: &str = "https://online-live1.services.u-blox.com/GetOnlineData.ashx";
-pub const USER_AGENT: &str = "estel-gps/0.1";
+pub const USER_AGENT: &str = concat!("estel-gps/", env!("CARGO_PKG_VERSION"));
 
 /// Temps GPS actual en segons (des del 6-1-1980), a partir del rellotge del sistema.
 pub fn gps_now() -> f64 {
@@ -299,8 +299,8 @@ pub fn ip_geolocate() -> Result<ApproxPos, String> {
     let try_one = |url: &str, lat_k: &str, lon_k: &str| -> Result<ApproxPos, String> {
         let t = download_text(url)?;
         let v: serde_json::Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-        let lat = v[lat_k].as_f64().ok_or("sense latitud")?;
-        let lon = v[lon_k].as_f64().ok_or("sense longitud")?;
+        let lat = v[lat_k].as_f64().ok_or(tr!("sense latitud"))?;
+        let lon = v[lon_k].as_f64().ok_or(tr!("sense longitud"))?;
         Ok(ApproxPos { lat, lon, alt: None, acc_m: 50_000.0 })
     };
     try_one("https://ipapi.co/json/", "latitude", "longitude")
@@ -325,7 +325,7 @@ pub fn assistnow_online(token: &str, pos: Option<ApproxPos>, mga: bool, gnss: &s
     let msgs = ubx::Parser::default().push(&bytes);
     if msgs.is_empty() {
         let txt = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_string();
-        return Err(format!("resposta sense dades UBX: {txt}"));
+        return Err(tr!("resposta sense dades UBX: {}", txt));
     }
     Ok(msgs)
 }

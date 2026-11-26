@@ -19,6 +19,10 @@ Dos modes de connexió (pestanya **Receptor → Connexió**, o `--gpsd` / `--dir
 
 ## Funcions
 
+- **Idiomes**: català, castellà i anglès. Per defecte s'agafa l'idioma del sistema (`LANGUAGE`, `LC_ALL`,
+  `LC_MESSAGES`, `LANG`) i es pot canviar al selector de la barra superior. Les traduccions són a
+  `src/translations.rs` (`cargo test` comprova que no en falti cap).
+
 - **Tauler**: vista del cel, barres de senyal (amb indicador d'efemèride/almanac per satèl·lit) i mapa.
 - **Mapa** (OpenStreetMap / OpenTopoMap): posició, cercle de precisió, rumb, gravació de traça i exportació GPX
   (a `~/Documents/Estel GPS/`).
@@ -28,6 +32,11 @@ Dos modes de connexió (pestanya **Receptor → Connexió**, o `--gpsd` / `--dir
   (serveix per veure si l'antena veu el cel encara que no hi hagi senyal).
 - **Senyal**: historial de 15 min del senyal (dB-Hz) per satèl·lit.
 - **Precisió**: anàlisi estàtica (σ E/N/U, CEP50, CEP95, 2DRMS, núvol de punts).
+- **Hora del sistema** (pestanya Receptor): compara l'hora GPS amb la del sistema i, amb un clic, ajusta el
+  rellotge (i el de maquinari) amb `pkexec`. Útil en equips sense connexió a internet. Si no hi ha cap agent
+  de polkit per demanar la contrasenya, l'aplicació mostra l'ordre equivalent amb `sudo` per copiar-la a una
+  terminal. Precisió d'unes dècimes de segon (retard USB/gpsd); si el desfasament passa de 2 s, apareix un
+  avís a la barra superior.
 - **AGPS**:
   - hora del sistema (NTP) + posició aproximada → `UBX-AID-INI`
   - almanac GPS descarregat de USCG Navcen (YUMA) i codificat a `UBX-AID-ALM`
@@ -57,6 +66,13 @@ Si dona un error de FUSE (Ubuntu 22.04+ sense `libfuse2`), instal·leu `libfuse2
 (Debian/Ubuntu) o `uucp` (Arch).
 
 Per generar-la: `packaging/build-appimage.sh` (cal `cargo-zigbuild`; compila contra glibc 2.28).
+La versió surt de `Cargo.toml` i de git (`packaging/version.sh`). Si hi ha canvis sense commit o el codi ha
+canviat des de l'etiqueta `vX.Y.Z` publicada, l'AppImage es marca com a versió de desenvolupament
+(p. ex. `0.2.0+g1a2b3c4.dirty`). Amb `--release`, el script s'atura en aquests casos. La versió es veu a la
+barra superior de l'aplicació i amb `estel-gps --version`.
+
+Per publicar una versió nova: puja `version` a `Cargo.toml`, fes el commit, genera-la amb
+`packaging/build-appimage.sh --release` i crea la versió `vX.Y.Z` a GitHub amb l'AppImage.
 
 ## Compilar i instal·lar
 

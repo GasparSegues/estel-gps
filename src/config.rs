@@ -39,6 +39,8 @@ pub struct Config {
     pub last_fix: Option<LastFix>,
     pub map_topo: bool,
     pub cache_eph: bool,
+    /// idioma de la interfície: "ca", "es", "en" o buit (el del sistema)
+    pub language: String,
 }
 
 impl Default for Config {
@@ -58,6 +60,7 @@ impl Default for Config {
             last_fix: None,
             map_topo: false,
             cache_eph: true,
+            language: String::new(),
         }
     }
 }

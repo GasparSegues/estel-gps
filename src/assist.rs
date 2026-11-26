@@ -32,13 +32,13 @@ pub fn load_almanac(link: &Link, force: bool) -> Vec<agps::Almanac> {
         .map(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(24 * 3600))
         .unwrap_or(false);
     if force || !fresh {
-        log(link, Level::Info, "Descarregant almanac GPS (YUMA, USCG Navcen)…");
+        log(link, Level::Info, tr!("Descarregant almanac GPS (YUMA, USCG Navcen)…"));
         match agps::download_text(agps::YUMA_URL) {
             Ok(t) if !agps::parse_yuma(&t).is_empty() => {
                 let _ = std::fs::write(&path, &t);
             }
-            Ok(_) => log(link, Level::Warn, "Almanac descarregat però buit o il·legible"),
-            Err(e) => log(link, Level::Warn, format!("No s'ha pogut descarregar l'almanac: {e}")),
+            Ok(_) => log(link, Level::Warn, tr!("Almanac descarregat però buit o il·legible")),
+            Err(e) => log(link, Level::Warn, tr!("No s'ha pogut descarregar l'almanac: {}", e)),
         }
     }
     let alm = std::fs::read_to_string(&path).map(|t| agps::parse_yuma(&t)).unwrap_or_default();
@@ -87,7 +87,7 @@ fn enable_ack_aiding(link: &Link, generation: Gen) {
     if generation.uses_valset() {
         let on = link.state.lock().unwrap().valcfg.get(&ubx::key::NAVSPG_ACKAIDING).copied() == Some(1);
         if !on {
-            link.send(&ubx::valset(&[(ubx::key::NAVSPG_ACKAIDING, 1)]), "Activar confirmació d'aiding", true);
+            link.send(&ubx::valset(&[(ubx::key::NAVSPG_ACKAIDING, 1)]), tr!("Activar confirmació d'aiding"), true);
             std::thread::sleep(Duration::from_millis(300));
             link.send(&ubx::valget(&ubx::key::READ), "poll", false);
         }
@@ -97,7 +97,7 @@ fn enable_ack_aiding(link: &Link, generation: Gen) {
     if let Some(p) = navx5 {
         if p.get(17) != Some(&1) {
             if let Some(m) = ubx::cfg_navx5_modify(&p, None, Some(true)) {
-                link.send(&m, "Activar confirmació d'aiding", true);
+                link.send(&m, tr!("Activar confirmació d'aiding"), true);
                 std::thread::sleep(Duration::from_millis(300));
                 link.send(&ubx::poll(ubx::CLS_CFG, ubx::CFG_NAVX5), "poll", false);
             }
@@ -123,7 +123,7 @@ pub fn run(link: Link, opts: Options) {
     log(
         &link,
         Level::Info,
-        format!("Inici de l'assistència AGPS ({}, missatges {})", generation.label(), if mga { "MGA" } else { "AID" }),
+        tr!("Inici de l'assistència AGPS ({}, missatges {})", generation.label(), if mga { "MGA" } else { "AID" }),
     );
 
     // 1. Demanar ACK per als missatges d'assistència (per poder verificar-los)
@@ -132,13 +132,13 @@ pub fn run(link: Link, opts: Options) {
     // 2. Posició aproximada
     let mut pos = opts.pos;
     if pos.is_none() && opts.use_ip {
-        log(&link, Level::Info, "Obtenint posició aproximada per IP…");
+        log(&link, Level::Info, tr!("Obtenint posició aproximada per IP…"));
         match agps::ip_geolocate() {
             Ok(p) => {
-                log(&link, Level::Ok, format!("Posició IP: {:.3}, {:.3} (±50 km)", p.lat, p.lon));
+                log(&link, Level::Ok, tr!("Posició IP: {:.3}, {:.3} (±50 km)", p.lat, p.lon));
                 pos = Some(p);
             }
-            Err(e) => log(&link, Level::Warn, format!("Geolocalització IP fallida: {e}")),
+            Err(e) => log(&link, Level::Warn, tr!("Geolocalització IP fallida: {}", e)),
         }
     }
 
@@ -163,14 +163,15 @@ pub fn run(link: Link, opts: Options) {
             &link,
             Level::Ok,
             match pos {
-                Some(p) => format!(
-                    "Temps (±{tacc_s} s{}) i posició ({:.4}, {:.4} ±{:.0} km) enviats",
-                    if ntp { ", NTP" } else { ", sense NTP" },
+                Some(p) => tr!(
+                    "Temps (±{} s{}) i posició ({:.4}, {:.4} ±{:.0} km) enviats",
+                    tacc_s,
+                    if ntp { ", NTP" } else { tr!(", sense NTP") },
                     p.lat,
                     p.lon,
                     p.acc_m / 1000.0
                 ),
-                None => format!("Temps enviat (±{tacc_s} s); cap posició aproximada disponible"),
+                None => tr!("Temps enviat (±{} s); cap posició aproximada disponible", tacc_s),
             },
         );
     }
@@ -180,7 +181,7 @@ pub fn run(link: Link, opts: Options) {
     let mut have_online = false;
     if !opts.token.trim().is_empty() {
         let gnss = if mga { assistnow_gnss(&link, generation) } else { "gps".into() };
-        log(&link, Level::Info, format!("Descarregant AssistNow Online (u-blox, {gnss})…"));
+        log(&link, Level::Info, tr!("Descarregant AssistNow Online (u-blox, {})…", gnss));
         match agps::assistnow_online(&opts.token, pos, mga, &gnss) {
             Ok(msgs) => {
                 let neph = msgs
@@ -190,7 +191,7 @@ pub fn run(link: Link, opts: Options) {
                 let n = link.send_many(&msgs, !mga);
                 sent += n;
                 have_online = neph > 0;
-                log(&link, Level::Ok, format!("AssistNow: {n} missatges enviats ({neph} efemèrides)"));
+                log(&link, Level::Ok, tr!("AssistNow: {} missatges enviats ({} efemèrides)", n, neph));
             }
             Err(e) => log(&link, Level::Error, format!("AssistNow Online: {e}")),
         }
@@ -200,12 +201,12 @@ pub fn run(link: Link, opts: Options) {
     if !have_online {
         let alm = load_almanac(&link, opts.force_alm_download);
         if alm.is_empty() {
-            log(&link, Level::Warn, "Cap almanac disponible");
+            log(&link, Level::Warn, tr!("Cap almanac disponible"));
         } else {
             let msgs: Vec<Msg> = alm.iter().map(|a| if mga { agps::mga_gps_alm(a) } else { agps::aid_alm(a) }).collect();
             let n = link.send_many(&msgs, !mga);
             sent += n;
-            log(&link, Level::Ok, format!("Almanac de {n} satèl·lits enviat (setmana GPS {})", alm[0].week));
+            log(&link, Level::Ok, tr!("Almanac de {} satèl·lits enviat (setmana GPS {})", n, alm[0].week));
         }
     }
 
@@ -224,9 +225,9 @@ pub fn run(link: Link, opts: Options) {
                     .collect();
                 let n = link.send_many(&msgs, false);
                 sent += n;
-                log(&link, Level::Ok, format!("Base de dades de navegació restaurada ({n} blocs, de fa {} min)", age / 60));
+                log(&link, Level::Ok, tr!("Base de dades de navegació restaurada ({} blocs, de fa {} min)", n, age / 60));
             } else if !cache.dbd.is_empty() {
-                log(&link, Level::Info, "La base de dades de navegació desada és antiga o d'un altre receptor");
+                log(&link, Level::Info, tr!("La base de dades de navegació desada és antiga o d'un altre receptor"));
             }
         } else {
             let msgs: Vec<Msg> = cache
@@ -242,9 +243,9 @@ pub fn run(link: Link, opts: Options) {
                 }
                 let n = link.send_many(&msgs, true);
                 sent += n;
-                log(&link, Level::Ok, format!("{n} efemèrides vigents restaurades de la memòria cau"));
+                log(&link, Level::Ok, tr!("{} efemèrides vigents restaurades de la memòria cau", n));
             } else if !cache.eph.is_empty() {
-                log(&link, Level::Info, "Les efemèrides desades ja han caducat (> 4 h)");
+                log(&link, Level::Info, tr!("Les efemèrides desades ja han caducat (> 4 h)"));
             }
         }
     }
@@ -262,17 +263,17 @@ pub fn run(link: Link, opts: Options) {
     } else {
         (st.rx_alm.len(), st.rx_eph.len())
     };
-    let summary = format!(
+    let summary = tr!(
         "{} missatges enviats · {} acceptats / {} rebutjats · al receptor: {} almanacs GPS, {} efemèrides",
         sent, st.aid_acks, st.aid_naks, nalm, neph
     );
     let lvl = if st.aid_naks > 0 { Level::Warn } else { Level::Ok };
-    st.log(lvl, format!("AGPS completat: {summary}"));
+    st.log(lvl, tr!("AGPS completat: {}", summary));
     st.agps_summary = summary;
     st.agps_last = Some(chrono::Local::now());
     st.agps_busy = false;
     if !st.fix.has_fix() {
-        st.start_ttff("després d'AGPS");
+        st.start_ttff(tr!("després d'AGPS"));
     }
 }
 

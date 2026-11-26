@@ -69,16 +69,38 @@ impl Tab {
         [Tab::Dashboard, Tab::Map, Tab::Sky, Tab::Signal, Tab::Survey, Tab::Agps, Tab::Receiver, Tab::Log];
     fn title(self) -> &'static str {
         match self {
-            Tab::Dashboard => "Tauler",
-            Tab::Map => "Mapa",
-            Tab::Sky => "Cel",
-            Tab::Signal => "Senyal",
-            Tab::Survey => "Precisió",
+            Tab::Dashboard => tr!("Tauler"),
+            Tab::Map => tr!("Mapa"),
+            Tab::Sky => tr!("Cel"),
+            Tab::Signal => tr!("Senyal"),
+            Tab::Survey => tr!("Precisió"),
             Tab::Agps => "AGPS",
-            Tab::Receiver => "Receptor",
-            Tab::Log => "Registre",
+            Tab::Receiver => tr!("Receptor"),
+            Tab::Log => tr!("Registre"),
         }
     }
+    /// Identificador estable per a `--tab=` (no depèn de l'idioma).
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "tauler",
+            Tab::Map => "mapa",
+            Tab::Sky => "cel",
+            Tab::Signal => "senyal",
+            Tab::Survey => "precisio",
+            Tab::Agps => "agps",
+            Tab::Receiver => "receptor",
+            Tab::Log => "registre",
+        }
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { tr!("sí") } else { tr!("no") }
+}
+
+/// Inicial de l'oest segons l'idioma (O / W).
+fn west_char() -> char {
+    tr!("O").chars().next().unwrap_or('W')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,6 +135,8 @@ pub struct App {
     ports: Vec<String>,
     /// esperant que l'usuari faci clic al mapa per marcar on és
     mark_mode: bool,
+    /// estat de la sincronització NTP (consultat cada 30 s)
+    ntp_checked: Option<(Instant, bool)>,
 }
 
 impl App {
@@ -120,7 +144,7 @@ impl App {
         setup_style(&cc.egui_ctx);
         let opts = || HttpOptions {
             cache: Some(crate::config::cache_dir().join("tiles")),
-            user_agent: Some(walkers::HeaderValue::from_static("estel-gps/0.1 (Linux desktop GNSS monitor)")),
+            user_agent: Some(walkers::HeaderValue::from_static(concat!("estel-gps/", env!("CARGO_PKG_VERSION"), " (Linux desktop GNSS monitor)"))),
             ..Default::default()
         };
         let tiles_osm = HttpTiles::with_options(walkers::sources::OpenStreetMap, opts(), cc.egui_ctx.clone());
@@ -155,7 +179,7 @@ impl App {
             cfg,
             tab: std::env::args()
                 .find_map(|a| a.strip_prefix("--tab=").map(str::to_lowercase))
-                .and_then(|t| Tab::ALL.into_iter().find(|x| x.title().to_lowercase() == t))
+                .and_then(|t| Tab::ALL.into_iter().find(|x| x.key() == t || x.title().to_lowercase() == t))
                 .unwrap_or(Tab::Dashboard),
             tiles_osm,
             tiles_topo,
@@ -178,6 +202,7 @@ impl App {
             },
             ports: crate::gpsd::list_serial_ports(),
             mark_mode: false,
+            ntp_checked: None,
         }
     }
 
@@ -225,13 +250,13 @@ impl App {
             (st.fix.has_fix(), st.device.is_some(), st.agps_busy)
         };
         let acc_txt = if acc_m >= 1000.0 { format!("±{:.1} km", acc_m / 1000.0) } else { format!("±{acc_m:.0} m") };
-        self.st.lock().unwrap().log(Level::Ok, format!("Posició aproximada marcada al mapa: {lat:.5}, {lon:.5} ({acc_txt})"));
-        self.status_msg = format!("Posició aproximada desada ({acc_txt}).");
+        self.st.lock().unwrap().log(Level::Ok, tr!("Posició aproximada marcada al mapa: {:.5}, {:.5} ({})", lat, lon, acc_txt));
+        self.status_msg = tr!("Posició aproximada desada ({}).", acc_txt);
         if !has_fix && has_dev && !busy {
-            self.status_msg += " S'envia l'AGPS al receptor…";
+            self.status_msg += &format!(" {}", tr!("S'envia l'AGPS al receptor…"));
             self.run_agps(false);
         } else if has_fix {
-            self.status_msg += " El receptor ja té posició pròpia.";
+            self.status_msg += &format!(" {}", tr!("El receptor ja té posició pròpia."));
         }
     }
 
@@ -299,7 +324,7 @@ impl App {
         if alive {
             if self.lost_since.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(false) {
                 self.auto_agps_done = false;
-                self.st.lock().unwrap().start_ttff("reconnexió");
+                self.st.lock().unwrap().start_ttff(tr!("reconnexió"));
             }
             self.lost_since = None;
         } else if self.lost_since.is_none() && self.started.elapsed() > Duration::from_secs(5) {
@@ -308,7 +333,7 @@ impl App {
         if has_dev && !self.ttff_started {
             self.ttff_started = true;
             if !has_fix {
-                self.st.lock().unwrap().start_ttff("arrencada");
+                self.st.lock().unwrap().start_ttff(tr!("arrencada"));
             }
         }
         if let Some(t) = self.device_seen {
@@ -317,7 +342,7 @@ impl App {
                 if !has_fix {
                     self.run_agps(false);
                 } else {
-                    self.st.lock().unwrap().log(Level::Info, "El receptor ja té posició: no cal AGPS");
+                    self.st.lock().unwrap().log(Level::Info, tr!("El receptor ja té posició: no cal AGPS"));
                 }
             }
         }
@@ -334,7 +359,7 @@ impl App {
             std::thread::spawn(move || {
                 let n = assist::save_cache(&l);
                 if n > 0 {
-                    l.state.lock().unwrap().log(Level::Info, format!("{n} efemèrides desades per a la propera arrencada"));
+                    l.state.lock().unwrap().log(Level::Info, tr!("{} efemèrides desades per a la propera arrencada", n));
                 }
             });
         }
@@ -392,6 +417,24 @@ fn opt(v: Option<f64>, dec: usize, unit: &str) -> String {
     }
 }
 
+/// Desfasament del rellotge: "+0.35 s" o, si és gran, "+3725 s (+1 h 02 min)".
+fn fmt_offset(o: f64) -> String {
+    if o.abs() < 60.0 {
+        format!("{o:+.2} s")
+    } else {
+        let m = (o.abs() / 60.0).round() as i64;
+        format!("{o:+.0} s ({}{} h {:02} min)", if o < 0.0 { "−" } else { "+" }, m / 60, m % 60)
+    }
+}
+
+fn offset_color(o: f64) -> Color32 {
+    match o.abs() {
+        x if x < 0.5 => GREEN,
+        x if x < 2.0 => YELLOW,
+        _ => RED,
+    }
+}
+
 fn dms(v: f64, pos: char, neg: char) -> String {
     let h = if v >= 0.0 { pos } else { neg };
     let a = v.abs();
@@ -419,6 +462,27 @@ fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
             .inner
         })
         .inner
+}
+
+/// Selector d'idioma de la barra superior. `cur` és el codi desat ("" = el del sistema).
+fn lang_selector(ui: &mut Ui, cur: &str, out: &mut Option<String>) {
+    use crate::i18n::{Lang, lang};
+    egui::ComboBox::from_id_salt("lang")
+        .selected_text(lang().native_name())
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            let sys = crate::i18n::system_lang().native_name();
+            if ui.selectable_label(cur.is_empty(), tr!("Automàtic ({})", sys)).clicked() {
+                *out = Some(String::new());
+            }
+            for l in Lang::ALL {
+                if ui.selectable_label(cur == l.code(), l.native_name()).clicked() {
+                    *out = Some(l.code().to_string());
+                }
+            }
+        })
+        .response
+        .on_hover_text(tr!("Idioma de la interfície"));
 }
 
 fn chip(ui: &mut Ui, text: &str, color: Color32) {
@@ -482,7 +546,7 @@ fn sky_plot(ui: &mut Ui, size: f32, d: &SkyData) {
         let col = if az % 90 == 0 { BORDER } else { BORDER.gamma_multiply(0.55) };
         painter.line_segment([c, pos2(c.x + r * a.sin(), c.y - r * a.cos())], Stroke::new(1.0, col));
     }
-    for (t, az) in [("N", 0.0f32), ("E", 90.0), ("S", 180.0), ("O", 270.0)] {
+    for (t, az) in [("N", 0.0f32), ("E", 90.0), ("S", 180.0), (tr!("O"), 270.0)] {
         let a = az.to_radians();
         painter.text(
             pos2(c.x + (r + 12.0) * a.sin(), c.y - (r + 12.0) * a.cos()),
@@ -551,18 +615,14 @@ fn sky_plot(ui: &mut Ui, size: f32, d: &SkyData) {
             if h.distance(q) < rad {
                 let flags = d.svinfo.get(&(s.gnss, s.svid));
                 hovered = Some(format!(
-                    "{} ({})\nAzimut {az:.0}°  Elevació {el:.0}°\nSenyal {:.0} dB-Hz{}\n{}",
+                    "{} ({})\n{}\n{}{}\n{}",
                     s.label(),
                     s.constellation(),
-                    s.ss,
-                    if s.used { " · en ús" } else { "" },
+                    tr!("Azimut {:.0}°  Elevació {:.0}°", az, el),
+                    tr!("Senyal {:.0} dB-Hz", s.ss),
+                    if s.used { tr!(" · en ús") } else { "" },
                     flags
-                        .map(|f| format!(
-                            "Estat: {} · Efem: {} · Alm: {}",
-                            f.quality_text(),
-                            if f.has_eph() { "sí" } else { "no" },
-                            if f.has_alm() { "sí" } else { "no" }
-                        ))
+                        .map(|f| tr!("Estat: {} · Efem: {} · Alm: {}", f.quality_text(), yes_no(f.has_eph()), yes_no(f.has_alm())))
                         .unwrap_or_default()
                 ));
             }
@@ -572,7 +632,7 @@ fn sky_plot(ui: &mut Ui, size: f32, d: &SkyData) {
         painter.text(
             c + vec2(0.0, r * 0.55),
             Align2::CENTER_CENTER,
-            "Sense posició aproximada: no es pot\npreveure on són els satèl·lits (pestanya AGPS)",
+            tr!("Sense posició aproximada: no es pot\npreveure on són els satèl·lits (pestanya AGPS)"),
             FontId::proportional(11.5),
             MUTED,
         );
@@ -597,7 +657,7 @@ fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<(u8, u32)
     let mut list: Vec<&Sat> = sats.iter().collect();
     list.sort_by_key(|s| (s.gnss, s.svid));
     if list.is_empty() {
-        painter.text(rect.center(), Align2::CENTER_CENTER, "Cap satèl·lit en seguiment", FontId::proportional(14.0), MUTED);
+        painter.text(rect.center(), Align2::CENTER_CENTER, tr!("Cap satèl·lit en seguiment"), FontId::proportional(14.0), MUTED);
         return;
     }
     let left = rect.left() + 26.0;
@@ -633,11 +693,12 @@ fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<(u8, u32)
         }
         if resp.hover_pos().map(|p| (p.x - x).abs() < slot / 2.0).unwrap_or(false) {
             tip = Some(format!(
-                "{} ({}) — {:.0} dB-Hz{}\nVerd: efemèride  ·  Blau: almanac",
+                "{} ({}) — {:.0} dB-Hz{}\n{}",
                 s.label(),
                 s.constellation(),
                 s.ss,
-                if s.used { " · en ús" } else { "" }
+                if s.used { tr!(" · en ús") } else { "" },
+                tr!("Verd: efemèride  ·  Blau: almanac"),
             ));
         }
     }
@@ -722,7 +783,7 @@ fn circle_pts(r: f64) -> Vec<[f64; 2]> {
 }
 
 fn export_gpx(track: &[crate::state::TrackPoint]) -> Result<std::path::PathBuf, String> {
-    let dir = dirs::document_dir().or_else(dirs::home_dir).ok_or("sense carpeta d'usuari")?.join("Estel GPS");
+    let dir = dirs::document_dir().or_else(dirs::home_dir).ok_or(tr!("sense carpeta d'usuari"))?.join("Estel GPS");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("traca-{}.gpx", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let mut s = String::from(
@@ -809,6 +870,7 @@ impl eframe::App for App {
 impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         let st = self.st.lock().unwrap();
+        let mut new_lang: Option<String> = None;
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
             let p = ui.painter();
@@ -817,17 +879,18 @@ impl App {
             p.circle_filled(r.center(), 2.5, ACCENT);
             p.circle_filled(r.center() + vec2(7.8, -7.8), 2.5, GREEN);
             ui.label(RichText::new("Estel GPS").size(20.0).strong());
+            ui.label(RichText::new(format!("v{}", crate::VERSION)).size(11.5).color(MUTED));
             ui.add_space(14.0);
             let (t, c) = if !st.json_connected {
-                (if st.direct { "port sèrie no disponible" } else { "gpsd desconnectat" }, RED)
+                (if st.direct { tr!("port sèrie no disponible") } else { tr!("gpsd desconnectat") }, RED)
             } else if st.device.is_none() {
-                ("cap receptor", ORANGE)
+                (tr!("cap receptor"), ORANGE)
             } else if !st.alive() {
-                ("receptor en silenci", ORANGE)
+                (tr!("receptor en silenci"), ORANGE)
             } else if st.direct {
-                ("receptor actiu · directe", GREEN)
+                (tr!("receptor actiu · directe"), GREEN)
             } else {
-                ("receptor actiu · gpsd", GREEN)
+                (tr!("receptor actiu · gpsd"), GREEN)
             };
             chip(ui, t, c);
             let fc = match st.fix.mode {
@@ -838,16 +901,19 @@ impl App {
             chip(ui, st.fix.mode_text(), fc);
             let used = st.sats.iter().filter(|s| s.used).count();
             let rx = st.sats.iter().filter(|s| s.ss > 0.0).count();
-            chip(ui, &format!("{used} en ús · {rx} rebuts · {} canals", st.sats.len()), ACCENT);
+            chip(ui, &tr!("{} en ús · {} rebuts · {} canals", used, rx, st.sats.len()), ACCENT);
             if let Some(h) = st.dops.hdop {
                 if st.fix.has_fix() {
                     chip(ui, &format!("HDOP {h:.1}"), if h < 2.0 { GREEN } else if h < 5.0 { YELLOW } else { ORANGE });
                 }
             }
+            if let Some(o) = st.clock.get().filter(|o| o.abs() >= 2.0) {
+                chip(ui, &tr!("Rellotge desfasat {}", fmt_offset(o)), ORANGE);
+            }
             match (st.ttff, st.ttff_start) {
                 (Some(d), _) => chip(ui, &format!("TTFF {:.0} s ({})", d.as_secs_f64(), st.ttff_label), PURPLE),
                 (None, Some(t0)) if !st.fix.has_fix() => {
-                    chip(ui, &format!("Cercant… {:.0} s", t0.elapsed().as_secs_f64()), MUTED)
+                    chip(ui, &tr!("Cercant… {:.0} s", t0.elapsed().as_secs_f64()), MUTED)
                 }
                 _ => {}
             }
@@ -855,86 +921,93 @@ impl App {
                 ui.add(egui::Spinner::new().color(ACCENT));
                 ui.label(RichText::new("AGPS…").color(ACCENT));
             }
-            if ui.available_width() > 190.0 { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.available_width() > 300.0 { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                lang_selector(ui, &self.cfg.language, &mut new_lang);
                 let utc = if st.fix.mode >= 2 {
                     st.fix.time.as_deref().and_then(|t| t.get(11..19)).map(|t| format!("{t} UTC (GPS)"))
                 } else {
                     None
                 }
-                .unwrap_or_else(|| format!("{} UTC (sistema)", chrono::Utc::now().format("%H:%M:%S")));
+                .unwrap_or_else(|| tr!("{} UTC (sistema)", chrono::Utc::now().format("%H:%M:%S")));
                 ui.label(RichText::new(utc).monospace().color(MUTED));
             }); }
         });
+        drop(st);
+        if let Some(code) = new_lang {
+            self.cfg.language = code;
+            crate::i18n::apply(&self.cfg.language);
+            self.save_cfg();
+        }
     }
 
     fn left_panel(&mut self, ui: &mut Ui) {
         let st = self.st.lock().unwrap();
         let f = st.fix.clone();
-        card(ui, "Posició", |ui| {
+        card(ui, tr!("Posició"), |ui| {
             if f.has_fix() {
                 let (lat, lon) = (f.lat.unwrap(), f.lon.unwrap());
                 ui.label(RichText::new(format!("{lat:.7}°")).size(22.0).monospace().strong());
                 ui.label(RichText::new(format!("{lon:.7}°")).size(22.0).monospace().strong());
-                ui.label(RichText::new(format!("{}   {}", dms(lat, 'N', 'S'), dms(lon, 'E', 'O'))).color(MUTED).size(12.0));
+                ui.label(RichText::new(format!("{}   {}", dms(lat, 'N', 'S'), dms(lon, 'E', west_char()))).color(MUTED).size(12.0));
                 ui.horizontal(|ui| {
-                    if ui.small_button("Copia").clicked() {
+                    if ui.small_button(tr!("Copia")).clicked() {
                         ui.ctx().copy_text(format!("{lat:.7}, {lon:.7}"));
                     }
-                    if ui.small_button("Obre a OpenStreetMap").clicked() {
+                    if ui.small_button(tr!("Obre a OpenStreetMap")).clicked() {
                         let url = format!("https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=18/{lat:.6}/{lon:.6}");
                         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
                     }
                 });
             } else {
-                ui.label(RichText::new("Sense posició").size(20.0).color(MUTED));
-                ui.label(RichText::new("Calen ≥ 4 satèl·lits amb senyal (≥ 3 per a 2D).").color(MUTED).size(12.0));
+                ui.label(RichText::new(tr!("Sense posició")).size(20.0).color(MUTED));
+                ui.label(RichText::new(tr!("Calen ≥ 4 satèl·lits amb senyal (≥ 3 per a 2D).")).color(MUTED).size(12.0));
             }
             ui.add_space(4.0);
             egui::Grid::new("pos").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                kv(ui, "Altitud (nivell del mar)", opt(f.alt_msl, 1, " m"));
-                kv(ui, "Altitud elipsoidal", opt(f.alt_hae, 1, " m"));
-                kv(ui, "Velocitat", opt(f.speed.map(|s| s * 3.6), 1, " km/h"));
-                kv(ui, "Rumb", opt(f.track, 0, "°"));
-                kv(ui, "Velocitat vertical", opt(f.climb, 2, " m/s"));
+                kv(ui, tr!("Altitud (nivell del mar)"), opt(f.alt_msl, 1, " m"));
+                kv(ui, tr!("Altitud elipsoidal"), opt(f.alt_hae, 1, " m"));
+                kv(ui, tr!("Velocitat"), opt(f.speed.map(|s| s * 3.6), 1, " km/h"));
+                kv(ui, tr!("Rumb"), opt(f.track, 0, "°"));
+                kv(ui, tr!("Velocitat vertical"), opt(f.climb, 2, " m/s"));
             });
         });
         ui.add_space(8.0);
-        card(ui, "Precisió estimada", |ui| {
+        card(ui, tr!("Precisió estimada"), |ui| {
             egui::Grid::new("prec").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                kv(ui, "Horitzontal (95%)", opt(f.eph, 1, " m"));
-                kv(ui, "Vertical (95%)", opt(f.epv, 1, " m"));
-                kv(ui, "Velocitat", opt(f.eps, 2, " m/s"));
-                kv(ui, "Temps", opt(f.ept, 3, " s"));
+                kv(ui, tr!("Horitzontal (95%)"), opt(f.eph, 1, " m"));
+                kv(ui, tr!("Vertical (95%)"), opt(f.epv, 1, " m"));
+                kv(ui, tr!("Velocitat"), opt(f.eps, 2, " m/s"));
+                kv(ui, tr!("Temps"), opt(f.ept, 3, " s"));
                 kv(ui, "HDOP / VDOP", format!("{} / {}", opt(st.dops.hdop, 2, ""), opt(st.dops.vdop, 2, "")));
                 kv(ui, "PDOP / GDOP", format!("{} / {}", opt(st.dops.pdop, 2, ""), opt(st.dops.gdop, 2, "")));
             });
         });
         ui.add_space(8.0);
-        card(ui, "Receptor", |ui| {
+        card(ui, tr!("Receptor"), |ui| {
             match &st.device {
                 Some(d) => {
-                    ui.label(RichText::new(if d.driver.is_empty() { "Receptor GNSS" } else { &d.driver }).strong());
+                    ui.label(RichText::new(if d.driver.is_empty() { tr!("Receptor GNSS") } else { &d.driver }).strong());
                     ui.label(RichText::new(&d.subtype).color(MUTED).size(12.0));
                     ui.label(RichText::new(d.path.rsplit('/').next().unwrap_or("")).color(MUTED).size(10.5));
                 }
                 None => {
-                    ui.label(RichText::new("Cap receptor detectat").color(ORANGE));
+                    ui.label(RichText::new(tr!("Cap receptor detectat")).color(ORANGE));
                 }
             }
             if let Some(h) = &st.monhw {
                 ui.add_space(6.0);
-                meter(ui, "AGC (guany)", h.agc as f32 / 8191.0, format!("{:.0}%", h.agc as f32 / 81.91), ACCENT);
-                meter(ui, "Soroll", (h.noise as f32 / 250.0).min(1.0), format!("{}", h.noise), MUTED);
+                meter(ui, tr!("AGC (guany)"), h.agc as f32 / 8191.0, format!("{:.0}%", h.agc as f32 / 81.91), ACCENT);
+                meter(ui, tr!("Soroll"), (h.noise as f32 / 250.0).min(1.0), format!("{}", h.noise), MUTED);
                 let jc = if h.jam_ind < 50 { GREEN } else if h.jam_ind < 120 { YELLOW } else { RED };
-                meter(ui, "Interferència (CW)", h.jam_ind as f32 / 255.0, format!("{}/255", h.jam_ind), jc);
+                meter(ui, tr!("Interferència (CW)"), h.jam_ind as f32 / 255.0, format!("{}/255", h.jam_ind), jc);
                 egui::Grid::new("hw").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                    kv(ui, "Antena", h.antenna_text().to_string());
+                    kv(ui, tr!("Antena"), h.antenna_text().to_string());
                     kv(
                         ui,
-                        "Alimentació antena",
+                        tr!("Alimentació antena"),
                         match h.antenna_power {
-                            0 => "apagada",
-                            1 => "activa",
+                            0 => tr!("apagada"),
+                            1 => tr!("activa"),
                             _ => "—",
                         },
                     );
@@ -942,7 +1015,7 @@ impl App {
             }
             ui.add_space(4.0);
             let (na, ne) = assist_counts(&st);
-            ui.label(RichText::new(format!("{} · almanac GPS: {na}/32 · efemèrides: {ne}", st.generation.label())).size(12.0).color(MUTED));
+            ui.label(RichText::new(tr!("{} · almanac GPS: {}/32 · efemèrides: {}", st.generation.label(), na, ne)).size(12.0).color(MUTED));
         });
     }
 
@@ -978,12 +1051,12 @@ impl App {
             let (svinfo, predicted) = self.sky_inputs(&st);
             ui.horizontal(|ui| {
                 ui.allocate_ui(vec2(sky + 26.0, top_h), |ui| {
-                    card(ui, "Vista del cel", |ui| {
+                    card(ui, tr!("Vista del cel"), |ui| {
                         sky_plot(ui, sky - 40.0, &SkyData { sats: &st.sats, svinfo: &svinfo, predicted: &predicted, trails: &st.sky_trail })
                     });
                 });
                 ui.allocate_ui(vec2(ui.available_width(), top_h), |ui| {
-                    card(ui, "Intensitat del senyal (dB-Hz)", |ui| {
+                    card(ui, tr!("Intensitat del senyal (dB-Hz)"), |ui| {
                         let w = ui.available_width();
                         signal_bars(ui, vec2(w, sky - 40.0), &st.sats, &svinfo);
                     });
@@ -1043,7 +1116,7 @@ impl App {
                             p.text(
                                 q + vec2(10.0, -26.0),
                                 Align2::LEFT_CENTER,
-                                "posició aproximada (AGPS)",
+                                tr!("posició aproximada (AGPS)"),
                                 FontId::proportional(12.0),
                                 Color32::from_rgb(60, 40, 10),
                             );
@@ -1085,7 +1158,7 @@ impl App {
                         p.circle_filled(c, 6.5, ACCENT);
                     } else if known && !manual_is_center {
                         p.circle_stroke(c, 9.0, Stroke::new(2.0, MUTED));
-                        p.text(c + vec2(0.0, 14.0), Align2::CENTER_TOP, "última posició coneguda", FontId::proportional(12.0), Color32::from_rgb(40, 40, 40));
+                        p.text(c + vec2(0.0, 14.0), Align2::CENTER_TOP, tr!("última posició coneguda"), FontId::proportional(12.0), Color32::from_rgb(40, 40, 40));
                     }
                     marked
                 });
@@ -1106,44 +1179,44 @@ impl App {
                     if ui.add(mk("−")).clicked() {
                         let _ = self.map_mem.zoom_out();
                     }
-                    if self.map_mem.detached().is_some() && ui.add(mk("Centra a la posició")).clicked() {
+                    if self.map_mem.detached().is_some() && ui.add(mk(tr!("Centra a la posició"))).clicked() {
                         self.map_mem.follow_my_position();
                     }
-                    let mb = egui::Button::new(RichText::new(if self.mark_mode { "Fes clic on ets…" } else { "Marca on soc" }).color(if self.mark_mode { BG } else { TEXT }))
+                    let mb = egui::Button::new(RichText::new(if self.mark_mode { tr!("Fes clic on ets…") } else { tr!("Marca on soc") }).color(if self.mark_mode { BG } else { TEXT }))
                         .fill(if self.mark_mode { ORANGE } else { PANEL.gamma_multiply(0.92) });
                     if ui
                         .add(mb)
-                        .on_hover_text("Marca al mapa on ets aproximadament: el receptor rep aquesta posició per l'AGPS i troba abans els satèl·lits.\nTambé pots fer clic dret al mapa en qualsevol moment. Esc per cancel·lar.")
+                        .on_hover_text(tr!("Marca al mapa on ets aproximadament: el receptor rep aquesta posició per l'AGPS i troba abans els satèl·lits.\nTambé pots fer clic dret al mapa en qualsevol moment. Esc per cancel·lar."))
                         .clicked()
                     {
                         self.mark_mode = !self.mark_mode;
                     }
-                    if ui.add(mk(if self.cfg.map_topo { "Mapa: topogràfic" } else { "Mapa: OSM" })).clicked() {
+                    if ui.add(mk(if self.cfg.map_topo { tr!("Mapa: topogràfic") } else { tr!("Mapa: OSM") })).clicked() {
                         self.cfg.map_topo = !self.cfg.map_topo;
                         self.save_cfg();
                     }
                     if full {
                         let mut st = self.st.lock().unwrap();
                         let rec = st.recording;
-                        let label = if rec { format!("Atura gravació ({} punts)", st.track.len()) } else { "Grava traça".to_string() };
+                        let label = if rec { tr!("Atura gravació ({} punts)", st.track.len()) } else { tr!("Grava traça").to_string() };
                         let b = egui::Button::new(RichText::new(label).color(if rec { BG } else { TEXT }))
                             .fill(if rec { RED } else { PANEL.gamma_multiply(0.92) });
                         if ui.add(b).clicked() {
                             st.recording = !rec;
-                            let msg = if rec { "Gravació de traça aturada" } else { "Gravació de traça iniciada" };
+                            let msg = if rec { tr!("Gravació de traça aturada") } else { tr!("Gravació de traça iniciada") };
                             st.log(Level::Info, msg);
                         }
                         if !st.track.is_empty() {
-                            if ui.add(mk("Exporta GPX")).clicked() {
+                            if ui.add(mk(tr!("Exporta GPX"))).clicked() {
                                 match export_gpx(&st.track) {
                                     Ok(p) => {
-                                        self.status_msg = format!("Desat: {}", p.display());
-                                        st.log(Level::Ok, format!("Traça exportada a {}", p.display()));
+                                        self.status_msg = tr!("Desat: {}", p.display());
+                                        st.log(Level::Ok, tr!("Traça exportada a {}", p.display()));
                                     }
-                                    Err(e) => st.log(Level::Error, format!("Error exportant GPX: {e}")),
+                                    Err(e) => st.log(Level::Error, tr!("Error exportant GPX: {}", e)),
                                 }
                             }
-                            if ui.add(mk("Esborra traça")).clicked() {
+                            if ui.add(mk(tr!("Esborra traça"))).clicked() {
                                 st.track.clear();
                             }
                         }
@@ -1167,18 +1240,18 @@ impl App {
         let sky = (avail.y - 80.0).min(avail.x * 0.48).max(260.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui(vec2(sky + 26.0, avail.y), |ui| {
-                card(ui, "Vista del cel", |ui| {
+                card(ui, tr!("Vista del cel"), |ui| {
                     sky_plot(ui, sky - 60.0, &SkyData { sats: &st.sats, svinfo: &svinfo, predicted: &predicted, trails: &st.sky_trail });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Cercle ple: en ús  ·  contorn: rebut però no usat  ·  puntejat: previst per l'almanac, sense senyal  ·  punt de color: sistema").size(11.5).color(MUTED));
+                        ui.label(RichText::new(tr!("Cercle ple: en ús  ·  contorn: rebut però no usat  ·  puntejat: previst per l'almanac, sense senyal  ·  punt de color: sistema")).size(11.5).color(MUTED));
                     });
                 });
             });
             ui.allocate_ui(vec2(ui.available_width(), avail.y), |ui| {
-                card(ui, "Satèl·lits", |ui| {
+                card(ui, tr!("Satèl·lits"), |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                         egui::Grid::new("sats").striped(true).num_columns(9).spacing([14.0, 5.0]).show(ui, |ui| {
-                            for h in ["Sat", "Sistema", "Azimut", "Elev.", "Senyal", "Estat", "Efem.", "Alm.", "Salut"] {
+                            for h in ["Sat", tr!("Sistema"), tr!("Azimut"), tr!("Elev."), tr!("Senyal"), tr!("Estat"), tr!("Efem."), tr!("Alm."), tr!("Salut")] {
                                 ui.label(RichText::new(h).color(MUTED).strong());
                             }
                             ui.end_row();
@@ -1191,21 +1264,21 @@ impl App {
                                 ui.label(opt(s.az.filter(|_| s.el.is_some()), 0, "°"));
                                 ui.label(opt(s.el, 0, "°"));
                                 ui.label(RichText::new(if s.ss > 0.0 { format!("{:.0} dB-Hz", s.ss) } else { "—".into() }).color(snr_color(s.ss)));
-                                ui.label(if s.used { RichText::new("en ús").color(GREEN) } else { RichText::new(f.map(|f| f.quality_text()).unwrap_or("—")) });
-                                let yn = |b: bool| if b { RichText::new("sí").color(GREEN) } else { RichText::new("no").color(MUTED) };
+                                ui.label(if s.used { RichText::new(tr!("en ús")).color(GREEN) } else { RichText::new(f.map(|f| f.quality_text()).unwrap_or("—")) });
+                                let yn = |b: bool| if b { RichText::new(yes_no(true)).color(GREEN) } else { RichText::new(yes_no(false)).color(MUTED) };
                                 ui.label(f.map(|f| yn(f.has_eph())).unwrap_or(RichText::new("—")));
                                 ui.label(f.map(|f| yn(f.has_alm())).unwrap_or(RichText::new("—")));
                                 ui.label(match s.health {
-                                    1 => RichText::new("bona").color(GREEN),
-                                    2 => RichText::new("dolenta").color(RED),
-                                    _ => RichText::new("desc.").color(MUTED),
+                                    1 => RichText::new(tr!("bona")).color(GREEN),
+                                    2 => RichText::new(tr!("dolenta")).color(RED),
+                                    _ => RichText::new(tr!("desc.")).color(MUTED),
                                 });
                                 ui.end_row();
                             }
                         });
                         if !predicted.is_empty() {
                             ui.add_space(10.0);
-                            ui.label(RichText::new("PREVISIÓ DE L'ALMANAC (GPS SOBRE L'HORITZÓ)").size(11.5).color(MUTED).strong());
+                            ui.label(RichText::new(tr!("PREVISIÓ DE L'ALMANAC (GPS SOBRE L'HORITZÓ)")).size(11.5).color(MUTED).strong());
                             let mut p = predicted.clone();
                             p.sort_by(|a, b| b.el.total_cmp(&a.el));
                             ui.horizontal_wrapped(|ui| {
@@ -1225,18 +1298,18 @@ impl App {
         let st = self.st.lock().unwrap();
         let (svinfo, _) = self.sky_inputs(&st);
         let h = ui.available_height();
-        card(ui, "Intensitat actual", |ui| {
+        card(ui, tr!("Intensitat actual"), |ui| {
             let w = ui.available_width();
             signal_bars(ui, vec2(w, (h * 0.4).max(200.0)), &st.sats, &svinfo);
         });
         ui.add_space(8.0);
-        card(ui, "Historial del senyal (últims 15 min)", |ui| {
+        card(ui, tr!("Historial del senyal (últims 15 min)"), |ui| {
             let now = st.t0.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
             egui_plot::Plot::new("snr")
                 .legend(egui_plot::Legend::default().position(egui_plot::Corner::LeftTop))
                 .include_y(0.0)
                 .include_y(50.0)
-                .x_axis_label("segons")
+                .x_axis_label(tr!("segons"))
                 .y_axis_label("dB-Hz")
                 .allow_drag(false)
                 .show(ui, |pui| {
@@ -1252,52 +1325,52 @@ impl App {
         let mut st = self.st.lock().unwrap();
         let s = survey(&st.survey);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Anàlisi de la dispersió de les posicions amb el receptor quiet (estil «survey»).").color(MUTED));
-            if ui.button("Reinicia").clicked() {
+            ui.label(RichText::new(tr!("Anàlisi de la dispersió de les posicions amb el receptor quiet (estil «survey»).")).color(MUTED));
+            if ui.button(tr!("Reinicia")).clicked() {
                 st.survey.clear();
             }
         });
         let Some(s) = s else {
             card(ui, "", |ui| {
-                ui.label(RichText::new("Encara no hi ha prou posicions. Calen almenys 2 fixos.").color(MUTED));
+                ui.label(RichText::new(tr!("Encara no hi ha prou posicions. Calen almenys 2 fixos.")).color(MUTED));
             });
             return;
         };
         ui.horizontal_top(|ui| {
             ui.allocate_ui(vec2(320.0, ui.available_height()), |ui| {
-                card(ui, "Estadístiques", |ui| {
+                card(ui, tr!("Estadístiques"), |ui| {
                     egui::Grid::new("svy").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
-                        kv(ui, "Mostres", format!("{}", s.n));
-                        kv(ui, "Latitud mitjana", format!("{:.8}°", s.lat));
-                        kv(ui, "Longitud mitjana", format!("{:.8}°", s.lon));
-                        kv(ui, "Altitud mitjana", opt(Some(s.alt), 2, " m"));
-                        kv(ui, "σ Est", format!("{:.2} m", s.sd_e));
-                        kv(ui, "σ Nord", format!("{:.2} m", s.sd_n));
-                        kv(ui, "σ Vertical", opt(Some(s.sd_u), 2, " m"));
+                        kv(ui, tr!("Mostres"), format!("{}", s.n));
+                        kv(ui, tr!("Latitud mitjana"), format!("{:.8}°", s.lat));
+                        kv(ui, tr!("Longitud mitjana"), format!("{:.8}°", s.lon));
+                        kv(ui, tr!("Altitud mitjana"), opt(Some(s.alt), 2, " m"));
+                        kv(ui, tr!("σ Est"), format!("{:.2} m", s.sd_e));
+                        kv(ui, tr!("σ Nord"), format!("{:.2} m", s.sd_n));
+                        kv(ui, tr!("σ Vertical"), opt(Some(s.sd_u), 2, " m"));
                         kv(ui, "CEP 50%", format!("{:.2} m", s.cep50));
                         kv(ui, "CEP 95%", format!("{:.2} m", s.cep95));
                         kv(ui, "2DRMS", format!("{:.2} m", s.drms2));
                     });
                     ui.add_space(6.0);
-                    if ui.button("Copia la posició mitjana").clicked() {
+                    if ui.button(tr!("Copia la posició mitjana")).clicked() {
                         ui.ctx().copy_text(format!("{:.8}, {:.8}", s.lat, s.lon));
                     }
                 });
             });
-            card(ui, "Dispersió horitzontal (m)", |ui| {
+            card(ui, tr!("Dispersió horitzontal (m)"), |ui| {
                 let n = s.pts.len();
                 let recent: Vec<[f64; 2]> = s.pts[n.saturating_sub(30)..].to_vec();
                 egui_plot::Plot::new("scatter")
                     .data_aspect(1.0)
                     .legend(egui_plot::Legend::default())
-                    .x_axis_label("Est (m)")
-                    .y_axis_label("Nord (m)")
+                    .x_axis_label(tr!("Est (m)"))
+                    .y_axis_label(tr!("Nord (m)"))
                     .show(ui, |pui| {
-                        pui.points(egui_plot::Points::new("Posicions", s.pts.clone()).radius(2.0).color(ACCENT.gamma_multiply(0.6)));
-                        pui.points(egui_plot::Points::new("Últimes 30", recent).radius(3.0).color(YELLOW));
+                        pui.points(egui_plot::Points::new(tr!("Posicions"), s.pts.clone()).radius(2.0).color(ACCENT.gamma_multiply(0.6)));
+                        pui.points(egui_plot::Points::new(tr!("Últimes 30"), recent).radius(3.0).color(YELLOW));
                         pui.line(egui_plot::Line::new("CEP 50%", circle_pts(s.cep50)).color(GREEN));
                         pui.line(egui_plot::Line::new("CEP 95%", circle_pts(s.cep95)).color(ORANGE));
-                        pui.points(egui_plot::Points::new("Mitjana", vec![[0.0, 0.0]]).radius(5.0).color(RED));
+                        pui.points(egui_plot::Points::new(tr!("Mitjana"), vec![[0.0, 0.0]]).radius(5.0).color(RED));
                     });
             });
         });
@@ -1318,39 +1391,39 @@ impl App {
                     st.sats.iter().filter(|s| s.ss > 0.0).count(),
                 )
             };
-            card(ui, "Assistència GPS (AGPS)", |ui| {
+            card(ui, tr!("Assistència GPS (AGPS)"), |ui| {
                 ui.label(
-                    "Un receptor USB sense bateria comença sempre «en fred»: no sap l'hora, on és ni on són els satèl·lits, \
+                    tr!("Un receptor USB sense bateria comença sempre «en fred»: no sap l'hora, on és ni on són els satèl·lits, \
                      i ha de descodificar l'almanac del cel (12,5 min). L'AGPS li dona per internet l'hora exacta, una posició \
-                     aproximada, l'almanac i, si n'hi ha, les efemèrides, i redueix el temps de primera posició.",
+                     aproximada, l'almanac i, si n'hi ha, les efemèrides, i redueix el temps de primera posició."),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    chip(ui, &format!("Almanac al receptor: {nalm}/32"), if nalm >= 24 { GREEN } else if nalm > 0 { YELLOW } else { RED });
-                    chip(ui, &format!("Efemèrides: {neph}"), if neph >= 4 { GREEN } else if neph > 0 { YELLOW } else { MUTED });
-                    chip(ui, &format!("Previstos sobre l'horitzó: {} · rebuts: {rx_now}", predicted.len()), ACCENT);
+                    chip(ui, &tr!("Almanac al receptor: {}/32", nalm), if nalm >= 24 { GREEN } else if nalm > 0 { YELLOW } else { RED });
+                    chip(ui, &tr!("Efemèrides: {}", neph), if neph >= 4 { GREEN } else if neph > 0 { YELLOW } else { MUTED });
+                    chip(ui, &tr!("Previstos sobre l'horitzó: {} · rebuts: {}", predicted.len(), rx_now), ACCENT);
                 });
                 if let Some(t) = last {
-                    ui.label(RichText::new(format!("Última assistència: {} — {summary}", t.format("%H:%M:%S"))).color(MUTED).size(12.5));
+                    ui.label(RichText::new(tr!("Última assistència: {} — {}", t.format("%H:%M:%S"), summary)).color(MUTED).size(12.5));
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let b = egui::Button::new(RichText::new("Executa AGPS ara").color(BG).strong()).fill(ACCENT);
+                    let b = egui::Button::new(RichText::new(tr!("Executa AGPS ara")).color(BG).strong()).fill(ACCENT);
                     if ui.add_enabled(!busy, b).clicked() {
                         self.run_agps(false);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Descarrega almanac nou i envia")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(tr!("Descarrega almanac nou i envia"))).clicked() {
                         self.run_agps(true);
                     }
-                    if !self.st.lock().unwrap().generation.uses_mga() && ui.button("Comprova què té el receptor").clicked() {
+                    if !self.st.lock().unwrap().generation.uses_mga() && ui.button(tr!("Comprova què té el receptor")).clicked() {
                         let l = self.link.clone();
                         std::thread::spawn(move || l.poll_aid());
                     }
-                    if ui.button("Desa efemèrides ara").clicked() {
+                    if ui.button(tr!("Desa efemèrides ara")).clicked() {
                         let l = self.link.clone();
                         std::thread::spawn(move || {
                             let n = assist::save_cache(&l);
-                            l.state.lock().unwrap().log(Level::Info, format!("{n} efemèrides vigents desades"));
+                            l.state.lock().unwrap().log(Level::Info, tr!("{} efemèrides vigents desades", n));
                         });
                     }
                     if busy {
@@ -1359,13 +1432,13 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            card(ui, "Posició aproximada", |ui| {
+            card(ui, tr!("Posició aproximada"), |ui| {
                 let lf = self.cfg.last_fix.clone();
                 ui.radio_value(
                     &mut self.pos_source,
                     PosSource::LastFix,
                     match &lf {
-                        Some(f) => format!(
+                        Some(f) => tr!(
                             "Última posició coneguda ({:.4}, {:.4} — {})",
                             f.lat,
                             f.lon,
@@ -1373,19 +1446,19 @@ impl App {
                                 .map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
                                 .unwrap_or_default()
                         ),
-                        None => "Última posició coneguda (encara cap)".into(),
+                        None => tr!("Última posició coneguda (encara cap)").into(),
                     },
                 );
-                ui.radio_value(&mut self.pos_source, PosSource::Manual, "Manual (escriu-la aquí o marca-la al mapa amb «Marca on soc» o clic dret)");
+                ui.radio_value(&mut self.pos_source, PosSource::Manual, tr!("Manual (escriu-la aquí o marca-la al mapa amb «Marca on soc» o clic dret)"));
                 if self.pos_source == PosSource::Manual {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Lat");
                         ui.add(egui::TextEdit::singleline(&mut self.manual[0]).desired_width(90.0));
                         ui.label("Lon");
                         ui.add(egui::TextEdit::singleline(&mut self.manual[1]).desired_width(90.0));
-                        ui.label("Alt (m)");
+                        ui.label(tr!("Alt (m)"));
                         ui.add(egui::TextEdit::singleline(&mut self.manual[2]).desired_width(60.0));
-                        if ui.button("Desa").clicked() {
+                        if ui.button(tr!("Desa")).clicked() {
                             let p = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok();
                             if let (Some(a), Some(b)) = (p(&self.manual[0]), p(&self.manual[1])) {
                                 self.cfg.manual_pos = Some((a, b, p(&self.manual[2]).unwrap_or(0.0)));
@@ -1396,36 +1469,36 @@ impl App {
                         }
                     });
                 }
-                ui.radio_value(&mut self.pos_source, PosSource::Ip, "Geolocalització per IP (ipapi.co / ipwho.is, ±50 km)");
+                ui.radio_value(&mut self.pos_source, PosSource::Ip, tr!("Geolocalització per IP (ipapi.co / ipwho.is, ±50 km)"));
                 if ui
-                    .checkbox(&mut self.cfg.use_ip_geoloc, "Si no hi ha cap altra posició, permet usar la geolocalització per IP")
+                    .checkbox(&mut self.cfg.use_ip_geoloc, tr!("Si no hi ha cap altra posició, permet usar la geolocalització per IP"))
                     .changed()
                 {
                     self.save_cfg();
                 }
             });
             ui.add_space(8.0);
-            card(ui, "Efemèrides (u-blox AssistNow Online)", |ui| {
+            card(ui, tr!("Efemèrides (u-blox AssistNow Online)"), |ui| {
                 ui.label(
-                    "Amb un testimoni gratuït de u-blox (Thingstream > Location Services > AssistNow) es descarreguen les \
-                     efemèrides actuals i el receptor pot fixar posició en pocs segons. Sense testimoni s'envien almanac, hora i posició.",
+                    tr!("Amb un testimoni gratuït de u-blox (Thingstream > Location Services > AssistNow) es descarreguen les \
+                     efemèrides actuals i el receptor pot fixar posició en pocs segons. Sense testimoni s'envien almanac, hora i posició."),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Testimoni");
+                    ui.label(tr!("Testimoni"));
                     let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.assistnow_token).password(!self.show_token).desired_width(320.0));
                     if r.lost_focus() {
                         self.save_cfg();
                     }
-                    ui.checkbox(&mut self.show_token, "mostra");
-                    ui.hyperlink_to("Obtenir testimoni", "https://portal.thingstream.io/");
+                    ui.checkbox(&mut self.show_token, tr!("mostra"));
+                    ui.hyperlink_to(tr!("Obtenir testimoni"), "https://portal.thingstream.io/");
                 });
             });
             ui.add_space(8.0);
-            card(ui, "Automatització", |ui| {
+            card(ui, tr!("Automatització"), |ui| {
                 let mut ch = false;
-                ch |= ui.checkbox(&mut self.cfg.auto_agps, "Executa l'AGPS automàticament en connectar el receptor").changed();
+                ch |= ui.checkbox(&mut self.cfg.auto_agps, tr!("Executa l'AGPS automàticament en connectar el receptor")).changed();
                 ch |= ui
-                    .checkbox(&mut self.cfg.cache_eph, "Desa les efemèrides del receptor cada 10 min i restaura-les en tornar-lo a connectar (< 4 h)")
+                    .checkbox(&mut self.cfg.cache_eph, tr!("Desa les efemèrides del receptor cada 10 min i restaura-les en tornar-lo a connectar (< 4 h)"))
                     .changed();
                 if ch {
                     self.save_cfg();
@@ -1493,31 +1566,31 @@ impl App {
         let rate_cur: Option<u16> = if vs { kv_get(K::RATE_MEAS).map(|v| v as u16) } else { rate.as_ref().map(|p| ubx::u16le(p, 0)) };
         let aop_cur: Option<bool> = if vs { kv_get(K::ANA_USE_ANA).map(|v| v != 0) } else { navx5.as_ref().map(|p| p[27] & 1 == 1) };
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            card(ui, "Connexió", |ui| {
+            card(ui, tr!("Connexió"), |ui| {
                 let running_direct = self.st.lock().unwrap().direct;
-                ui.label(RichText::new(format!(
+                ui.label(RichText::new(tr!(
                     "Ara: {}",
-                    if running_direct { "connexió directa al port sèrie" } else { "a través de gpsd" }
+                    if running_direct { tr!("connexió directa al port sèrie") } else { tr!("a través de gpsd") }
                 )).strong());
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.conn_saved.0, "gpsd".to_string(), "gpsd (compartit amb altres programes)");
-                    ui.radio_value(&mut self.conn_saved.0, "direct".to_string(), "Directa (sense gpsd)");
+                    ui.radio_value(&mut self.conn_saved.0, "gpsd".to_string(), tr!("gpsd (compartit amb altres programes)"));
+                    ui.radio_value(&mut self.conn_saved.0, "direct".to_string(), tr!("Directa (sense gpsd)"));
                 });
                 if self.conn_saved.0 == "direct" {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Port:");
-                        let sel = if self.conn_saved.1.is_empty() { "Automàtic".to_string() } else { self.conn_saved.1.rsplit('/').next().unwrap_or("").to_string() };
+                        ui.label(tr!("Port:"));
+                        let sel = if self.conn_saved.1.is_empty() { tr!("Automàtic").to_string() } else { self.conn_saved.1.rsplit('/').next().unwrap_or("").to_string() };
                         egui::ComboBox::from_id_salt("port").selected_text(sel).width(330.0).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.conn_saved.1, String::new(), "Automàtic (primer u-blox trobat)");
+                            ui.selectable_value(&mut self.conn_saved.1, String::new(), tr!("Automàtic (primer u-blox trobat)"));
                             for p in self.ports.clone() {
                                 let short = p.rsplit('/').next().unwrap_or("").to_string();
                                 ui.selectable_value(&mut self.conn_saved.1, p, short);
                             }
                         });
-                        if ui.small_button("Actualitza").clicked() {
+                        if ui.small_button(tr!("Actualitza")).clicked() {
                             self.ports = crate::gpsd::list_serial_ports();
                         }
-                        ui.label("Velocitat:");
+                        ui.label(tr!("Velocitat:"));
                         egui::ComboBox::from_id_salt("baud").selected_text(format!("{}", self.conn_saved.2)).show_ui(ui, |ui| {
                             for b in [4800u32, 9600, 19200, 38400, 57600, 115200, 230400] {
                                 ui.selectable_value(&mut self.conn_saved.2, b, format!("{b}"));
@@ -1525,53 +1598,55 @@ impl App {
                         });
                     });
                     ui.label(RichText::new(
-                        "Per USB la velocitat no importa. Cal ser al grup «uucp» i que gpsd estigui aturat \
-                         (sudo systemctl stop gpsd gpsd.socket), o es repartiran les dades.",
+                        tr!("Per USB la velocitat no importa. Cal ser al grup «uucp» i que gpsd estigui aturat \
+                         (sudo systemctl stop gpsd gpsd.socket), o es repartiran les dades."),
                     ).color(MUTED).size(12.0));
                 }
                 let changed = (self.conn_saved.0 == "direct") != running_direct
                     || (running_direct && self.conn_saved.1 != self.cfg.serial_device)
                     || (running_direct && self.conn_saved.2 != self.cfg.serial_baud);
                 ui.horizontal(|ui| {
-                    let b = egui::Button::new(RichText::new("Desa i reinicia l'aplicació").color(if changed { BG } else { TEXT }))
+                    let b = egui::Button::new(RichText::new(tr!("Desa i reinicia l'aplicació")).color(if changed { BG } else { TEXT }))
                         .fill(if changed { ACCENT } else { CARD });
                     if ui.add(b).clicked() {
                         self.restart(ui);
                     }
                     if changed {
-                        ui.label(RichText::new("cal reiniciar per aplicar el canvi").color(YELLOW).size(12.0));
+                        ui.label(RichText::new(tr!("cal reiniciar per aplicar el canvi")).color(YELLOW).size(12.0));
                     }
                 });
             });
             ui.add_space(8.0);
-            card(ui, "Informació", |ui| {
+            card(ui, tr!("Informació"), |ui| {
                 egui::Grid::new("info").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                     if let Some(d) = &dev {
-                        kv(ui, "Dispositiu", d.path.rsplit('/').next().unwrap_or("").chars().take(48).collect::<String>());
-                        kv(ui, "Controlador", d.driver.clone());
-                        kv(ui, "Velocitat sèrie", format!("{} bps", d.bps));
+                        kv(ui, tr!("Dispositiu"), d.path.rsplit('/').next().unwrap_or("").chars().take(48).collect::<String>());
+                        kv(ui, tr!("Controlador"), d.driver.clone());
+                        kv(ui, tr!("Velocitat sèrie"), format!("{} bps", d.bps));
                     }
-                    kv(ui, "Generació", generation.label().to_string());
+                    kv(ui, tr!("Generació"), generation.label().to_string());
                     for (i, v) in ver.iter().enumerate() {
-                        kv(ui, if i == 0 { "Versió" } else { "" }, v.clone());
+                        kv(ui, if i == 0 { tr!("Versió") } else { "" }, v.clone());
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Torna a llegir la configuració").clicked() {
+                    if ui.button(tr!("Torna a llegir la configuració")).clicked() {
                         let l = self.link.clone();
                         std::thread::spawn(move || l.poll_config());
                     }
                 });
             });
             ui.add_space(8.0);
-            card(ui, "Sistemes GNSS", |ui| {
+            card(ui, tr!("Hora del sistema"), |ui| self.clock_card(ui));
+            ui.add_space(8.0);
+            card(ui, tr!("Sistemes GNSS"), |ui| {
                 match generation {
                     Gen::M8 | Gen::M10 => {
                         ui.label(
                             RichText::new(if generation == Gen::M8 {
-                                "El u-blox M8 pot seguir fins a 3 sistemes principals alhora (p. ex. GPS + Galileo + GLONASS)."
+                                tr!("El u-blox M8 pot seguir fins a 3 sistemes principals alhora (p. ex. GPS + Galileo + GLONASS).")
                             } else {
-                                "El u-blox M10 pot seguir fins a 4 sistemes alhora; el receptor rebutja les combinacions no vàlides."
+                                tr!("El u-blox M10 pot seguir fins a 4 sistemes alhora; el receptor rebutja les combinacions no vàlides.")
                             })
                             .color(MUTED),
                         );
@@ -1590,12 +1665,12 @@ impl App {
                                 }
                             }
                             if available.is_empty() {
-                                ui.label(RichText::new("(configuració no llegida)").color(MUTED));
+                                ui.label(RichText::new(tr!("(configuració no llegida)")).color(MUTED));
                             }
                         });
                     }
                     _ => {
-                        ui.label(RichText::new("El u-blox 7 pot seguir GPS (amb QZSS i SBAS) o GLONASS, però no tots dos alhora.").color(MUTED));
+                        ui.label(RichText::new(tr!("El u-blox 7 pot seguir GPS (amb QZSS i SBAS) o GLONASS, però no tots dos alhora.")).color(MUTED));
                         let gps_on = enabled.contains(&0);
                         let glo_on = enabled.contains(&6);
                         ui.horizontal_wrapped(|ui| {
@@ -1606,15 +1681,15 @@ impl App {
                                 self.set_systems(generation, &[6]);
                             }
                             if gnss.is_empty() {
-                                ui.label(RichText::new("(configuració no llegida)").color(MUTED));
+                                ui.label(RichText::new(tr!("(configuració no llegida)")).color(MUTED));
                             }
                         });
                     }
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("SBAS (correccions per satèl·lit):");
-                    for (m, t) in [(SbasMode::Off, "Desactivat"), (SbasMode::Auto, "Automàtic"), (SbasMode::Egnos, "EGNOS (Europa)")] {
+                    ui.label(tr!("SBAS (correccions per satèl·lit):"));
+                    for (m, t) in [(SbasMode::Off, tr!("Desactivat")), (SbasMode::Auto, tr!("Automàtic")), (SbasMode::Egnos, tr!("EGNOS (Europa)"))] {
                         if ui.selectable_label(sbas_cur == Some(m), t).clicked() && sbas_cur != Some(m) {
                             let msg = if vs { ubx::valset_sbas(m) } else { ubx::cfg_sbas(m) };
                             self.send(msg, &format!("SBAS: {t}"));
@@ -1623,48 +1698,48 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            card(ui, "Navegació", |ui| {
+            card(ui, tr!("Navegació"), |ui| {
                 let models = [
-                    (0u8, "Portàtil"),
-                    (2, "Estacionari"),
-                    (3, "A peu"),
-                    (4, "Automòbil"),
-                    (5, "Mar"),
-                    (6, "Aeri < 1g"),
-                    (7, "Aeri < 2g"),
-                    (8, "Aeri < 4g"),
+                    (0u8, tr!("Portàtil")),
+                    (2, tr!("Estacionari")),
+                    (3, tr!("A peu")),
+                    (4, tr!("Automòbil")),
+                    (5, tr!("Mar")),
+                    (6, tr!("Aeri < 1g")),
+                    (7, tr!("Aeri < 2g")),
+                    (8, tr!("Aeri < 4g")),
                 ];
                 let cur = dyn_cur;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Model dinàmic:");
+                    ui.label(tr!("Model dinàmic:"));
                     egui::ComboBox::from_id_salt("dyn")
                         .selected_text(cur.and_then(|c| models.iter().find(|m| m.0 == c)).map(|m| m.1).unwrap_or("—"))
                         .show_ui(ui, |ui| {
                             for (id, t) in models {
                                 if ui.selectable_label(cur == Some(id), t).clicked() && cur != Some(id) {
                                     let msg = if vs { ubx::valset(&[(K::NAVSPG_DYNMODEL, id as u64)]) } else { ubx::cfg_nav5_dyn(id) };
-                                    self.send(msg, &format!("Model dinàmic: {t}"));
+                                    self.send(msg, &tr!("Model dinàmic: {}", t));
                                 }
                             }
                         });
-                    ui.label(RichText::new("«Estacionari» millora la precisió si el receptor no es mou.").color(MUTED).size(12.0));
+                    ui.label(RichText::new(tr!("«Estacionari» millora la precisió si el receptor no es mou.")).color(MUTED).size(12.0));
                 });
                 let cur_rate = rate_cur;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Freqüència d'actualització:");
+                    ui.label(tr!("Freqüència d'actualització:"));
                     for (ms, t) in [(1000u16, "1 Hz"), (500, "2 Hz"), (250, "4 Hz"), (200, "5 Hz")] {
                         if ui.selectable_label(cur_rate == Some(ms), t).clicked() && cur_rate != Some(ms) {
                             let msg = if vs { ubx::valset(&[(K::RATE_MEAS, ms as u64)]) } else { ubx::cfg_rate(ms) };
-                            self.send(msg, &format!("Freqüència {t}"));
+                            self.send(msg, &tr!("Freqüència {}", t));
                         }
                     }
                 });
                 if let Some(mut aop) = aop_cur {
                     if ui
-                        .checkbox(&mut aop, "AssistNow Autonomous (el receptor prediu òrbites a partir de les efemèrides rebudes)")
+                        .checkbox(&mut aop, tr!("AssistNow Autonomous (el receptor prediu òrbites a partir de les efemèrides rebudes)"))
                         .changed()
                     {
-                        let label = if aop { "AOP activat" } else { "AOP desactivat" };
+                        let label = if aop { tr!("AOP activat") } else { tr!("AOP desactivat") };
                         if vs {
                             self.send(ubx::valset(&[(K::ANA_USE_ANA, aop as u64)]), label);
                         } else if let Some(m) = navx5.as_deref().and_then(|p| ubx::cfg_navx5_modify(p, Some(aop), None)) {
@@ -1674,13 +1749,13 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            card(ui, "Reinici i memòria", |ui| {
-                ui.label(RichText::new("Útil per mesurar el temps de primera posició (TTFF) amb i sense AGPS.").color(MUTED));
+            card(ui, tr!("Reinici i memòria"), |ui| {
+                ui.label(RichText::new(tr!("Útil per mesurar el temps de primera posició (TTFF) amb i sense AGPS.")).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
                     for (k, t, d) in [
-                        (Restart::Hot, "Reinici en calent", "conserva-ho tot"),
-                        (Restart::Warm, "Reinici tebi", "esborra efemèrides"),
-                        (Restart::Cold, "Reinici en fred", "esborra-ho tot"),
+                        (Restart::Hot, tr!("Reinici en calent"), tr!("conserva-ho tot")),
+                        (Restart::Warm, tr!("Reinici tebi"), tr!("esborra efemèrides")),
+                        (Restart::Cold, tr!("Reinici en fred"), tr!("esborra-ho tot")),
                     ] {
                         if ui.button(t).on_hover_text(d).clicked() {
                             self.send(ubx::cfg_rst(k), t);
@@ -1695,11 +1770,11 @@ impl App {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Desa la configuració al receptor").clicked() {
-                        self.send(ubx::cfg_save(), "Desar configuració");
+                    if ui.button(tr!("Desa la configuració al receptor")).clicked() {
+                        self.send(ubx::cfg_save(), tr!("Desar configuració"));
                     }
                     ui.label(
-                        RichText::new("Molts receptors USB barats no tenen flash ni bateria: la configuració es perd en desconnectar-los.")
+                        RichText::new(tr!("Molts receptors USB barats no tenen flash ni bateria: la configuració es perd en desconnectar-los."))
                             .color(MUTED)
                             .size(12.0),
                     );
@@ -1709,6 +1784,100 @@ impl App {
     }
 
     /// Activa exactament els sistemes indicats (gnssId) segons la generació del receptor.
+    fn ntp_synced(&mut self) -> bool {
+        match self.ntp_checked {
+            Some((t, v)) if t.elapsed() < Duration::from_secs(30) => v,
+            _ => {
+                let v = agps::ntp_synced();
+                self.ntp_checked = Some((Instant::now(), v));
+                v
+            }
+        }
+    }
+
+    fn clock_card(&mut self, ui: &mut Ui) {
+        let (off, gps_time, busy, cmd) = {
+            let st = self.st.lock().unwrap();
+            (st.clock.get(), st.fix.time.clone().filter(|_| st.fix.has_fix()), st.clock_busy, st.clock_cmd.clone())
+        };
+        egui::Grid::new("clock").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            kv(ui, tr!("Hora GPS"), gps_time.as_deref().and_then(|t| t.get(11..19)).map(|t| format!("{t} UTC")).unwrap_or_else(|| "—".into()));
+            kv(ui, tr!("Hora del sistema"), format!("{} UTC", chrono::Utc::now().format("%H:%M:%S")));
+            ui.label(RichText::new(tr!("Diferència (GPS − sistema)")).color(MUTED));
+            match off {
+                Some(o) => ui.label(RichText::new(fmt_offset(o)).monospace().color(offset_color(o))),
+                None => ui.label(RichText::new("—").monospace()),
+            };
+            ui.end_row();
+        });
+        if off.is_none() {
+            ui.label(RichText::new(tr!("Cal una posició (2D o 3D) per comparar l'hora del GPS amb la del sistema.")).color(MUTED).size(12.0));
+        }
+        if self.ntp_synced() {
+            ui.label(
+                RichText::new(tr!("El sistema ja se sincronitza per internet (NTP): normalment no cal ajustar-la. És útil quan no hi ha connexió."))
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            let b = egui::Button::new(RichText::new(tr!("Ajusta l'hora del sistema amb la del GPS")).color(if off.is_some() { BG } else { TEXT }))
+                .fill(if off.is_some() { ACCENT } else { CARD });
+            if ui
+                .add_enabled(off.is_some() && !busy, b)
+                .on_hover_text(tr!("Demana la contrasenya d'administrador. També actualitza el rellotge de maquinari (RTC)."))
+                .clicked()
+            {
+                self.sync_clock();
+            }
+            if busy {
+                ui.add(egui::Spinner::new().color(ACCENT));
+            }
+            if let Some(o) = off {
+                if ui.small_button(tr!("Copia l'ordre per a la terminal")).clicked() {
+                    ui.ctx().copy_text(crate::clock::manual_command(o));
+                }
+            }
+        });
+        if let Some(c) = off.map(crate::clock::manual_command).or(cmd.clone()).filter(|_| cmd.is_some()) {
+            ui.label(
+                RichText::new(tr!("No s'ha pogut demanar la contrasenya (no hi ha cap agent de polkit). Copia aquesta ordre i executa-la en una terminal:"))
+                    .color(YELLOW)
+                    .size(12.0),
+            );
+            ui.add(egui::Label::new(RichText::new(c).monospace().size(11.0)).wrap());
+        }
+    }
+
+    /// Ajusta l'hora del sistema amb la del GPS (en un fil: el diàleg de contrasenya bloqueja).
+    fn sync_clock(&self) {
+        let Some(off) = self.st.lock().unwrap().clock.get() else { return };
+        {
+            let mut st = self.st.lock().unwrap();
+            st.clock_busy = true;
+            st.clock_cmd = None;
+        }
+        let shared = self.st.clone();
+        std::thread::spawn(move || {
+            use crate::clock::SetError;
+            let res = crate::clock::set_system_time(off);
+            let mut st = shared.lock().unwrap();
+            st.clock_busy = false;
+            match res {
+                Ok(()) => {
+                    st.clock.clear();
+                    st.log(Level::Ok, tr!("Hora del sistema ajustada amb la del GPS ({})", fmt_offset(off)));
+                }
+                Err(SetError::Cancelled) => st.log(Level::Warn, tr!("Ajust de l'hora cancel·lat")),
+                Err(SetError::NoAgent) => {
+                    st.clock_cmd = Some(crate::clock::manual_command(off));
+                    st.log(Level::Warn, tr!("No s'ha pogut demanar la contrasenya per ajustar l'hora: cal fer-ho des d'una terminal"));
+                }
+                Err(SetError::Failed(e)) => st.log(Level::Error, tr!("No s'ha pogut ajustar l'hora del sistema: {}", e)),
+            }
+        });
+    }
+
     fn set_systems(&self, generation: Gen, enable: &[u8]) {
         let msg = if generation.uses_valset() {
             use ubx::key as K;
@@ -1731,18 +1900,18 @@ impl App {
             cur.as_deref().and_then(|p| ubx::cfg_gnss_modify(p, enable))
         };
         if let Some(m) = msg {
-            self.send(m, "Canvi de sistemes GNSS");
-            self.st.lock().unwrap().start_ttff("canvi de GNSS");
+            self.send(m, tr!("Canvi de sistemes GNSS"));
+            self.st.lock().unwrap().start_ttff(tr!("canvi de GNSS"));
         }
     }
 
     fn tab_log(&mut self, ui: &mut Ui) {
         let mut st = self.st.lock().unwrap();
         ui.horizontal(|ui| {
-            if ui.button("Esborra").clicked() {
+            if ui.button(tr!("Esborra")).clicked() {
                 st.log.clear();
             }
-            if ui.button("Copia-ho tot").clicked() {
+            if ui.button(tr!("Copia-ho tot")).clicked() {
                 let t: String = st.log.iter().map(|l| format!("{} {}\n", l.time.format("%H:%M:%S"), l.text)).collect();
                 ui.ctx().copy_text(t);
             }

@@ -6,6 +6,10 @@
 #
 # Requisits: mise (rust + zig), cargo-zigbuild (`cargo install --locked cargo-zigbuild`).
 # appimagetool es descarrega automàticament a ~/.cache/estel-gps-tools.
+#
+# La versió surt de Cargo.toml i de l'estat de git (vegeu packaging/version.sh):
+#   packaging/build-appimage.sh            versió de desenvolupament si hi ha canvis (0.2.0+g1a2b3c4.dirty)
+#   packaging/build-appimage.sh --release  falla si el codi no està net o la versió ja està publicada
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,14 +17,15 @@ cd "$ROOT"
 
 TARGET=x86_64-unknown-linux-gnu
 GLIBC=2.28
-VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+VERSION="$(packaging/version.sh "$@")"
 TOOLS="$HOME/.cache/estel-gps-tools"
 TARGET_DIR="$(mise exec -- cargo metadata --format-version 1 --no-deps \
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 OUT="${OUT:-$ROOT/dist}"
 
 echo "==> Compilant estel-gps $VERSION (glibc $GLIBC)"
-mise exec zig@0.13 -- sh -c "PATH=\$HOME/.cargo/bin:\$PATH cargo zigbuild --release --target $TARGET.$GLIBC"
+# ESTEL_VERSION queda dins del binari: l'aplicació la mostra a la barra superior i amb --version
+ESTEL_VERSION="$VERSION" mise exec zig@0.13 -- sh -c "PATH=\$HOME/.cargo/bin:\$PATH cargo zigbuild --release --target $TARGET.$GLIBC"
 BIN="$TARGET_DIR/$TARGET/release/estel-gps"
 
 mkdir -p "$TOOLS"
@@ -39,12 +44,14 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
 install -m755 "$BIN" "$APPDIR/usr/bin/estel-gps"
 strip "$APPDIR/usr/bin/estel-gps" || true
 install -m644 packaging/estel-gps.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/estel-gps.svg"
-install -m644 packaging/estel-gps.desktop "$APPDIR/usr/share/applications/estel-gps.desktop"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 install -m644 packaging/estel-gps.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/estel-gps.png"
 # A l'arrel cal un PNG: appimagetool en genera el .DirIcon
 cp packaging/estel-gps.png "$APPDIR/estel-gps.png"
-cp packaging/estel-gps.desktop "$APPDIR/estel-gps.desktop"
+# versió al llançador (X-AppImage-Version), també a la còpia de usr/share/applications
+for d in "$APPDIR/estel-gps.desktop" "$APPDIR/usr/share/applications/estel-gps.desktop"; do
+  { cat packaging/estel-gps.desktop; echo "X-AppImage-Version=$VERSION"; } > "$d"
+done
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
@@ -56,5 +63,5 @@ chmod +x "$APPDIR/AppRun"
 mkdir -p "$OUT"
 DEST="$OUT/Estel-GPS-$VERSION-x86_64.AppImage"
 echo "==> Empaquetant $DEST"
-ARCH=x86_64 "$TOOLS/appimagetool" --no-appstream "$APPDIR" "$DEST"
+ARCH=x86_64 VERSION="$VERSION" "$TOOLS/appimagetool" --no-appstream "$APPDIR" "$DEST"
 echo "==> Fet: $DEST"

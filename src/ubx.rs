@@ -306,12 +306,12 @@ impl SvInfo {
     }
     pub fn quality_text(&self) -> &'static str {
         match self.quality {
-            0 => "inactiu",
-            1 => "cercant",
-            2 => "adquirit",
-            3 => "inutilitzable",
-            4 => "codi enganxat",
-            _ => "codi+portadora",
+            0 => tr!("inactiu"),
+            1 => tr!("cercant"),
+            2 => tr!("adquirit"),
+            3 => tr!("inutilitzable"),
+            4 => tr!("codi enganxat"),
+            _ => tr!("codi+portadora"),
         }
     }
 }
@@ -349,11 +349,11 @@ pub struct MonHw {
 impl MonHw {
     pub fn antenna_text(&self) -> &'static str {
         match self.antenna_status {
-            0 => "inicialitzant",
-            2 => "correcta",
-            3 => "curtcircuit",
-            4 => "oberta",
-            _ => "integrada / desconeguda",
+            0 => tr!("inicialitzant"),
+            2 => tr!("correcta"),
+            3 => tr!("curtcircuit"),
+            4 => tr!("oberta"),
+            _ => tr!("integrada / desconeguda"),
         }
     }
 }
@@ -512,7 +512,7 @@ impl Gen {
             Gen::G7 => "u-blox 7",
             Gen::M8 => "u-blox M8",
             Gen::M10 => "u-blox M10 / F9",
-            Gen::Unknown => "u-blox (generació desconeguda)",
+            Gen::Unknown => tr!("u-blox (generació desconeguda)"),
         }
     }
     /// Assistència amb missatges MGA (M8 i posteriors) en lloc d'AID
@@ -550,12 +550,12 @@ impl SvStatus {
     }
     pub fn quality_text(&self) -> &'static str {
         match self.quality {
-            0 => "inactiu",
-            1 => "cercant",
-            2 => "adquirit",
-            3 => "inutilitzable",
-            4 => "codi enganxat",
-            _ => "codi+portadora",
+            0 => tr!("inactiu"),
+            1 => tr!("cercant"),
+            2 => tr!("adquirit"),
+            3 => tr!("inutilitzable"),
+            4 => tr!("codi enganxat"),
+            _ => tr!("codi+portadora"),
         }
     }
 }

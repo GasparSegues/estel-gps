@@ -113,7 +113,7 @@ impl Link {
     /// Envia un missatge UBX al receptor. `ack`: esperar ACK/NAK del receptor.
     pub fn send(&self, msg: &Msg, label: &str, ack: bool) -> bool {
         let Some(path) = self.device_path() else {
-            self.state.lock().unwrap().log(Level::Error, format!("{label}: cap receptor connectat"));
+            self.state.lock().unwrap().log(Level::Error, tr!("{}: cap receptor connectat", label));
             return false;
         };
         let bytes = match self.conn {
@@ -133,7 +133,7 @@ impl Link {
         drop(w);
         let mut st = self.state.lock().unwrap();
         if !ok {
-            st.log(Level::Error, format!("{label}: no s'ha pogut escriure al receptor"));
+            st.log(Level::Error, tr!("{}: no s'ha pogut escriure al receptor", label));
             return false;
         }
         if ack {
@@ -200,8 +200,8 @@ impl Link {
         if gpsd_running() {
             self.state.lock().unwrap().log(
                 Level::Warn,
-                "gpsd està en marxa i també llegeix el receptor: les dades es repartiran entre tots dos. \
-                 Atura'l amb: sudo systemctl stop gpsd gpsd.socket",
+                tr!("gpsd està en marxa i també llegeix el receptor: les dades es repartiran entre tots dos. \
+                 Atura'l amb: sudo systemctl stop gpsd gpsd.socket"),
             );
         }
         loop {
@@ -225,7 +225,7 @@ impl Link {
                         let mut st = self.state.lock().unwrap();
                         st.device = Some(DeviceInfo {
                             path: p.clone(),
-                            driver: "u-blox (connexió directa)".into(),
+                            driver: tr!("u-blox (connexió directa)").into(),
                             subtype: String::new(),
                             subtype1: String::new(),
                             bps: baud,
@@ -233,7 +233,7 @@ impl Link {
                         });
                         st.json_connected = true;
                         st.raw_connected = true;
-                        st.log(Level::Ok, format!("Port obert en mode directe: {p} ({baud} bps)"));
+                        st.log(Level::Ok, tr!("Port obert en mode directe: {} ({} bps)", p, baud));
                     }
                     (self.notify)();
                     // detecta la generació i activa els missatges necessaris (gpsd ho feia per nosaltres)
@@ -273,7 +273,7 @@ impl Link {
                             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(e) => {
-                                self.state.lock().unwrap().log(Level::Warn, format!("Receptor desconnectat ({e})"));
+                                self.state.lock().unwrap().log(Level::Warn, tr!("Receptor desconnectat ({})", e));
                                 break;
                             }
                         }
@@ -289,11 +289,11 @@ impl Link {
                 }
                 None => {
                     let msg = if candidates.is_empty() {
-                        "No s'ha trobat cap port sèrie de GPS (connecta el receptor)".to_string()
+                        tr!("No s'ha trobat cap port sèrie de GPS (connecta el receptor)").to_string()
                     } else {
-                        let mut m = format!("No es pot obrir el port: {}", errors.join("; "));
+                        let mut m = tr!("No es pot obrir el port: {}", errors.join("; "));
                         if m.to_lowercase().contains("permission") || m.to_lowercase().contains("denegat") {
-                            m += " — cal ser al grup «uucp» (sudo usermod -aG uucp $USER i tornar a iniciar sessió)";
+                            m += tr!(" — cal ser al grup «uucp» (sudo usermod -aG uucp $USER i tornar a iniciar sessió)");
                         }
                         m
                     };
@@ -344,14 +344,14 @@ impl Link {
     /// Activa la sortida de NAV-PVT, NAV-DOP i la llista de satèl·lits segons la generació.
     fn enable_direct_output(&self, generation: ubx::Gen) {
         let st_log = |t: String| self.state.lock().unwrap().log(Level::Info, t);
-        st_log(format!("Receptor detectat: {}", generation.label()));
+        st_log(tr!("Receptor detectat: {}", generation.label()));
         match generation {
             ubx::Gen::M10 => {
                 use ubx::key::*;
                 // UART1 (mòduls M10 amb adaptador USB-sèrie) i USB (si el xip en té)
                 self.send(
                     &ubx::valset(&[(MSGOUT_NAV_PVT_UART1, 1), (MSGOUT_NAV_DOP_UART1, 1), (MSGOUT_NAV_SAT_UART1, 1)]),
-                    "Activar sortida NAV (UART1)",
+                    tr!("Activar sortida NAV (UART1)"),
                     true,
                 );
                 std::thread::sleep(Duration::from_millis(60));
@@ -373,7 +373,7 @@ impl Link {
                     ],
                 };
                 for &(c, i) in list {
-                    self.send(&ubx::cfg_msg(c, i, 1), &format!("Activar {}", ubx::name(c, i)), true);
+                    self.send(&ubx::cfg_msg(c, i, 1), &tr!("Activar {}", ubx::name(c, i)), true);
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -408,7 +408,7 @@ impl Link {
                     {
                         let mut st = self.state.lock().unwrap();
                         st.json_connected = true;
-                        st.log(Level::Ok, format!("Connectat a gpsd ({})", self.addr()));
+                        st.log(Level::Ok, tr!("Connectat a gpsd ({})", self.addr()));
                     }
                     announced = false;
                     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
@@ -422,13 +422,13 @@ impl Link {
                     }
                     let mut st = self.state.lock().unwrap();
                     st.json_connected = false;
-                    st.log(Level::Warn, "Connexió amb gpsd perduda; reintentant…");
+                    st.log(Level::Warn, tr!("Connexió amb gpsd perduda; reintentant…"));
                 }
                 Err(e) => {
                     if !announced {
                         self.state.lock().unwrap().log(
                             Level::Error,
-                            format!("No es pot connectar a gpsd ({}): {e}. Prova el mode de connexió directa.", self.addr()),
+                            tr!("No es pot connectar a gpsd ({}): {}. Prova el mode de connexió directa.", self.addr(), e),
                         );
                         announced = true;
                     }
@@ -488,7 +488,7 @@ impl Link {
                 }
                 st.pending.pop_front();
                 if c != ubx::CLS_AID {
-                    st.log(Level::Warn, format!("{label} ({}): sense confirmació del receptor", ubx::name(c, i)));
+                    st.log(Level::Warn, tr!("{} ({}): sense confirmació del receptor", label, ubx::name(c, i)));
                 }
             }
         }
@@ -509,7 +509,7 @@ impl Link {
                 let activated = v.get("activated").and_then(Value::as_str).is_some();
                 let new = st.device.as_ref().map(|o| o.path != d.path).unwrap_or(true);
                 if v.get("activated").map(|a| a.as_f64() == Some(0.0)).unwrap_or(false) {
-                    st.log(Level::Warn, format!("Dispositiu desconnectat: {}", d.path));
+                    st.log(Level::Warn, tr!("Dispositiu desconnectat: {}", d.path));
                     st.device = None;
                     st.generation = ubx::Gen::Unknown;
                     st.has_nav_sat = false;
@@ -518,7 +518,7 @@ impl Link {
                 }
                 if !d.driver.is_empty() || st.device.is_none() {
                     if new && activated {
-                        st.log(Level::Ok, format!("Receptor actiu: {} ({})", d.path, d.driver));
+                        st.log(Level::Ok, tr!("Receptor actiu: {} ({})", d.path, d.driver));
                     }
                     let mut d = d;
                     if let Some(old) = &st.device {
@@ -597,9 +597,9 @@ impl Link {
                     if p[0] == ubx::CLS_AID {
                         if ok { st.aid_acks += 1 } else { st.aid_naks += 1 }
                     } else if ok {
-                        st.log(Level::Ok, format!("{label}: acceptat pel receptor"));
+                        st.log(Level::Ok, tr!("{}: acceptat pel receptor", label));
                     } else {
-                        st.log(Level::Error, format!("{label}: REBUTJAT pel receptor (NAK)"));
+                        st.log(Level::Error, tr!("{}: REBUTJAT pel receptor (NAK)", label));
                     }
                 } else if p[0] == ubx::CLS_AID {
                     if ok { st.aid_acks += 1 } else { st.aid_naks += 1 }
@@ -655,7 +655,7 @@ impl Link {
                 if g != st.generation && g != ubx::Gen::Unknown {
                     st.generation = g;
                     st.has_nav_sat = false;
-                    st.log(Level::Info, format!("Generació del receptor: {}", g.label()));
+                    st.log(Level::Info, tr!("Generació del receptor: {}", g.label()));
                 }
                 if direct {
                     let sub = st.mon_ver.iter().take(2).cloned().collect::<Vec<_>>().join(",");
