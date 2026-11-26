@@ -32,6 +32,10 @@ pub struct Config {
     pub use_ip_geoloc: bool,
     pub assistnow_token: String,
     pub manual_pos: Option<(f64, f64, f64)>,
+    /// la posició manual s'ha marcat al mapa (alçada desconeguda)
+    pub manual_from_map: bool,
+    /// incertesa de la posició manual (m)
+    pub manual_acc_m: Option<f64>,
     pub last_fix: Option<LastFix>,
     pub map_topo: bool,
     pub cache_eph: bool,
@@ -49,6 +53,8 @@ impl Default for Config {
             use_ip_geoloc: false,
             assistnow_token: String::new(),
             manual_pos: None,
+            manual_from_map: false,
+            manual_acc_m: None,
             last_fix: None,
             map_topo: false,
             cache_eph: true,
@@ -92,10 +98,16 @@ impl Config {
 
 /// Dades AID desades del receptor (efemèrides i HUI), en hexadecimal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AidCache {
     pub saved_unix: i64,
     pub eph: Vec<String>,
     pub hui: Option<String>,
+    /// Base de dades de navegació MGA-DBD (u-blox M8/M10)
+    pub dbd: Vec<String>,
+    pub dbd_unix: i64,
+    /// Versió de maquinari del receptor que ha generat la DBD
+    pub dbd_hw: String,
 }
 
 pub fn hex(b: &[u8]) -> String {

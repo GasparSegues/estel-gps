@@ -461,3 +461,290 @@ pub fn parse_dop(p: &[u8]) -> Option<[f64; 5]> {
     let d = |o| u16le(p, o) as f64 * 0.01;
     Some([d(4), d(6), d(8), d(10), d(12)])
 }
+
+// ======================================================================
+// Generacions de receptor: u-blox 7, M8 i M10 (i compatibles F9)
+// ======================================================================
+
+pub const NAV_SAT: u8 = 0x35;
+pub const MON_RF: u8 = 0x38;
+pub const CFG_VALSET: u8 = 0x8A;
+pub const CFG_VALGET: u8 = 0x8B;
+pub const CLS_MGA: u8 = 0x13;
+pub const MGA_GPS: u8 = 0x00;
+pub const MGA_INI: u8 = 0x40;
+pub const MGA_ACK: u8 = 0x60;
+pub const MGA_DBD: u8 = 0x80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Gen {
+    #[default]
+    Unknown,
+    /// u-blox 7 (protocol 14): missatges CFG clàssics, assistència AID
+    G7,
+    /// u-blox M8 (protocol 15–23): CFG clàssics, assistència MGA, NAV-SAT
+    M8,
+    /// u-blox M10 / F9 (protocol ≥ 27): configuració per claus (VALSET/VALGET), MGA, MON-RF
+    M10,
+}
+
+impl Gen {
+    pub fn from_mon_ver(v: &[String]) -> Gen {
+        let hw = v.iter().find(|s| s.starts_with("HW ")).map(|s| s[3..].trim().to_string()).unwrap_or_default();
+        let protver = v
+            .iter()
+            .find_map(|s| s.strip_prefix("PROTVER").map(|r| r.trim_start_matches(['=', ' ']).trim().to_string()))
+            .and_then(|s| s.parse::<f32>().ok());
+        match hw.get(..4) {
+            Some("0007") => Gen::G7,
+            Some("0008") => Gen::M8,
+            Some("000A") | Some("0019") | Some("0027") => Gen::M10,
+            _ => match protver {
+                Some(p) if p >= 27.0 => Gen::M10,
+                Some(p) if p >= 15.0 => Gen::M8,
+                Some(_) => Gen::G7,
+                None => Gen::Unknown,
+            },
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Gen::G7 => "u-blox 7",
+            Gen::M8 => "u-blox M8",
+            Gen::M10 => "u-blox M10 / F9",
+            Gen::Unknown => "u-blox (generació desconeguda)",
+        }
+    }
+    /// Assistència amb missatges MGA (M8 i posteriors) en lloc d'AID
+    pub fn uses_mga(self) -> bool {
+        matches!(self, Gen::M8 | Gen::M10)
+    }
+    /// Configuració per claus (M10, F9)
+    pub fn uses_valset(self) -> bool {
+        self == Gen::M10
+    }
+}
+
+/// Estat unificat d'un satèl·lit (de NAV-SVINFO o NAV-SAT), indexat per (gnssId, svId).
+#[derive(Clone, Debug, Default)]
+pub struct SvStatus {
+    pub gnss: u8,
+    pub svid: u32,
+    pub used: bool,
+    pub quality: u8,
+    pub cno: u8,
+    pub elev: Option<i8>,
+    pub azim: Option<i16>,
+    pub eph: bool,
+    pub alm: bool,
+    pub aop: bool,
+    pub unhealthy: bool,
+}
+
+impl SvStatus {
+    pub fn has_eph(&self) -> bool {
+        self.eph
+    }
+    pub fn has_alm(&self) -> bool {
+        self.alm
+    }
+    pub fn quality_text(&self) -> &'static str {
+        match self.quality {
+            0 => "inactiu",
+            1 => "cercant",
+            2 => "adquirit",
+            3 => "inutilitzable",
+            4 => "codi enganxat",
+            _ => "codi+portadora",
+        }
+    }
+}
+
+/// Converteix la numeració de NAV-SVINFO (u-blox 7) a (gnssId, svId).
+pub fn svinfo_to_status(v: &[SvInfo]) -> Vec<SvStatus> {
+    v.iter()
+        .filter(|s| s.svid > 0)
+        .map(|s| {
+            let id = s.svid as u32;
+            let (gnss, svid) = match id {
+                1..=32 => (0, id),
+                65..=96 => (6, id - 64),
+                120..=158 => (1, id),
+                193..=197 => (5, id - 192),
+                _ => (255, id),
+            };
+            let orbit = s.flags & 0x04 != 0;
+            SvStatus {
+                gnss,
+                svid,
+                used: s.flags & 0x01 != 0,
+                quality: s.quality,
+                cno: s.cno,
+                elev: orbit.then_some(s.elev),
+                azim: orbit.then_some(s.azim),
+                eph: s.flags & 0x08 != 0,
+                alm: s.flags & 0x20 != 0,
+                aop: s.flags & 0x40 != 0,
+                unhealthy: s.flags & 0x10 != 0,
+            }
+        })
+        .collect()
+}
+
+/// UBX-NAV-SAT (M8 i posteriors).
+pub fn parse_nav_sat(p: &[u8]) -> Vec<SvStatus> {
+    if p.len() < 8 {
+        return vec![];
+    }
+    let n = p[5] as usize;
+    (0..n)
+        .filter_map(|k| {
+            let o = 8 + 12 * k;
+            if o + 12 > p.len() {
+                return None;
+            }
+            let flags = u32le(p, o + 8);
+            let orbit_src = (flags >> 8) & 0x7;
+            let elev = p[o + 3] as i8;
+            let known = orbit_src != 0 && elev >= -90;
+            Some(SvStatus {
+                gnss: p[o],
+                svid: p[o + 1] as u32,
+                used: flags & 0x08 != 0,
+                quality: (flags & 0x07) as u8,
+                cno: p[o + 2],
+                elev: known.then_some(elev),
+                azim: known.then_some(i16le(p, o + 4)),
+                eph: flags & (1 << 11) != 0,
+                alm: flags & (1 << 12) != 0,
+                aop: flags & (1 << 14) != 0,
+                unhealthy: (flags >> 4) & 0x3 == 2,
+            })
+        })
+        .collect()
+}
+
+/// UBX-MON-RF (M10/F9): agafa el primer bloc de RF com a MON-HW.
+pub fn parse_mon_rf(p: &[u8]) -> Option<MonHw> {
+    if p.len() < 4 + 24 {
+        return None;
+    }
+    let o = 4;
+    Some(MonHw {
+        noise: u16le(p, o + 12),
+        agc: u16le(p, o + 14),
+        antenna_status: p[o + 2],
+        antenna_power: p[o + 3],
+        jam_state: p[o + 1] & 0x03,
+        jam_ind: p[o + 16],
+    })
+}
+
+// ---------- Configuració per claus (CFG-VALSET / CFG-VALGET) ----------
+
+pub mod key {
+    pub const SIGNAL_GPS_ENA: u32 = 0x1031_001F;
+    pub const SIGNAL_SBAS_ENA: u32 = 0x1031_0020;
+    pub const SIGNAL_GAL_ENA: u32 = 0x1031_0021;
+    pub const SIGNAL_BDS_ENA: u32 = 0x1031_0022;
+    pub const SIGNAL_QZSS_ENA: u32 = 0x1031_0024;
+    pub const SIGNAL_GLO_ENA: u32 = 0x1031_0025;
+    pub const NAVSPG_DYNMODEL: u32 = 0x2011_0021;
+    pub const NAVSPG_ACKAIDING: u32 = 0x1011_0025;
+    pub const RATE_MEAS: u32 = 0x3021_0001;
+    pub const ANA_USE_ANA: u32 = 0x1023_0001;
+    pub const SBAS_PRNSCANMASK: u32 = 0x5036_0006;
+    pub const MSGOUT_NAV_PVT_UART1: u32 = 0x2091_0007;
+    pub const MSGOUT_NAV_PVT_USB: u32 = 0x2091_0009;
+    pub const MSGOUT_NAV_SAT_UART1: u32 = 0x2091_0016;
+    pub const MSGOUT_NAV_SAT_USB: u32 = 0x2091_0018;
+    pub const MSGOUT_NAV_DOP_UART1: u32 = 0x2091_0039;
+    pub const MSGOUT_NAV_DOP_USB: u32 = 0x2091_003B;
+
+    /// Claus de configuració que llegim del receptor
+    pub const READ: [u32; 11] = [
+        SIGNAL_GPS_ENA,
+        SIGNAL_SBAS_ENA,
+        SIGNAL_GAL_ENA,
+        SIGNAL_BDS_ENA,
+        SIGNAL_QZSS_ENA,
+        SIGNAL_GLO_ENA,
+        NAVSPG_DYNMODEL,
+        NAVSPG_ACKAIDING,
+        RATE_MEAS,
+        ANA_USE_ANA,
+        SBAS_PRNSCANMASK,
+    ];
+}
+
+/// Mida en bytes del valor d'una clau (bits 28–30 de l'identificador).
+pub fn key_size(k: u32) -> usize {
+    match (k >> 28) & 0x7 {
+        1 | 2 => 1,
+        3 => 2,
+        4 => 4,
+        5 => 8,
+        _ => 1,
+    }
+}
+
+/// CFG-VALSET a la RAM (aplicació immediata, no persistent).
+pub fn valset(items: &[(u32, u64)]) -> Msg {
+    let mut p = vec![0u8, 0x01, 0, 0]; // version 0, capa RAM
+    for &(k, v) in items {
+        p.extend_from_slice(&k.to_le_bytes());
+        p.extend_from_slice(&v.to_le_bytes()[..key_size(k)]);
+    }
+    Msg { class: CLS_CFG, id: CFG_VALSET, payload: p }
+}
+
+/// CFG-VALSET a RAM + BBR + flash (persistent).
+pub fn valset_persistent(items: &[(u32, u64)]) -> Msg {
+    let mut m = valset(items);
+    m.payload[1] = 0x07;
+    m
+}
+
+pub fn valget(keys: &[u32]) -> Msg {
+    let mut p = vec![0u8, 0, 0, 0]; // version 0, capa RAM, posició 0
+    for k in keys {
+        p.extend_from_slice(&k.to_le_bytes());
+    }
+    Msg { class: CLS_CFG, id: CFG_VALGET, payload: p }
+}
+
+pub fn parse_valget(p: &[u8]) -> Vec<(u32, u64)> {
+    let mut v = Vec::new();
+    let mut o = 4;
+    while o + 4 <= p.len() {
+        let k = u32le(p, o);
+        let n = key_size(k);
+        o += 4;
+        if o + n > p.len() {
+            break;
+        }
+        let mut b = [0u8; 8];
+        b[..n].copy_from_slice(&p[o..o + n]);
+        v.push((k, u64::from_le_bytes(b)));
+        o += n;
+    }
+    v
+}
+
+/// MGA-ACK-DATA0: Some(acceptat) per a missatges d'assistència MGA.
+pub fn parse_mga_ack(p: &[u8]) -> Option<bool> {
+    (p.len() >= 8).then(|| p[0] == 1)
+}
+
+/// SBAS per claus (M10/F9).
+pub fn valset_sbas(mode: SbasMode) -> Msg {
+    match mode {
+        SbasMode::Off => valset(&[(key::SIGNAL_SBAS_ENA, 0)]),
+        SbasMode::Auto => valset(&[(key::SIGNAL_SBAS_ENA, 1), (key::SBAS_PRNSCANMASK, 0)]),
+        // EGNOS: PRN 120, 123, 124, 126, 136 (bits relatius a PRN 120)
+        SbasMode::Egnos => valset(&[
+            (key::SIGNAL_SBAS_ENA, 1),
+            (key::SBAS_PRNSCANMASK, (1 << 0) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 16)),
+        ]),
+    }
+}

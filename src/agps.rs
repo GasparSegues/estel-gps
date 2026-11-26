@@ -184,6 +184,54 @@ pub fn aid_alm(a: &Almanac) -> Msg {
     Msg { class: ubx::CLS_AID, id: ubx::AID_ALM, payload: p }
 }
 
+// ---------------- Assistència MGA (u-blox M8 / M10) ----------------
+
+/// UBX-MGA-INI-TIME_UTC: hora UTC del sistema.
+pub fn mga_ini_time(time_acc_s: u16) -> Msg {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::Utc::now();
+    let mut p = vec![0x10, 0x00, 0x00, LEAP_SECONDS as u8];
+    p.extend_from_slice(&(t.year() as u16).to_le_bytes());
+    p.extend_from_slice(&[t.month() as u8, t.day() as u8, t.hour() as u8, t.minute() as u8, t.second() as u8, 0]);
+    p.extend_from_slice(&t.timestamp_subsec_nanos().to_le_bytes());
+    p.extend_from_slice(&time_acc_s.to_le_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(&0u32.to_le_bytes());
+    Msg { class: ubx::CLS_MGA, id: ubx::MGA_INI, payload: p }
+}
+
+/// UBX-MGA-INI-POS_LLH: posició aproximada.
+pub fn mga_ini_pos(pos: ApproxPos) -> Msg {
+    let mut p = vec![0x01, 0x00, 0, 0];
+    p.extend_from_slice(&((pos.lat * 1e7).round() as i32).to_le_bytes());
+    p.extend_from_slice(&((pos.lon * 1e7).round() as i32).to_le_bytes());
+    p.extend_from_slice(&((pos.alt.unwrap_or(0.0) * 100.0).round() as i32).to_le_bytes());
+    // sense alçada coneguda s'amplia la incertesa
+    let acc = if pos.alt.is_some() { pos.acc_m } else { pos.acc_m.max(2_000.0) };
+    p.extend_from_slice(&((acc * 100.0).min(u32::MAX as f64) as u32).to_le_bytes());
+    Msg { class: ubx::CLS_MGA, id: ubx::MGA_INI, payload: p }
+}
+
+/// UBX-MGA-GPS-ALM: almanac d'un satèl·lit GPS.
+pub fn mga_gps_alm(a: &Almanac) -> Msg {
+    let sc = |rad: f64| rad / PI;
+    let raw = |v: f64, pow: i32| (v / 2f64.powi(pow)).round() as i64;
+    let mut p = vec![0x02, 0x00, a.prn as u8, a.health as u8];
+    p.extend_from_slice(&(raw(a.e, -21) as u16).to_le_bytes());
+    p.push((a.week & 0xFF) as u8);
+    p.push(raw(a.toa, 12) as u8);
+    p.extend_from_slice(&(raw(sc(a.i0) - 0.30, -19) as i16).to_le_bytes());
+    p.extend_from_slice(&(raw(sc(a.omega_dot), -38) as i16).to_le_bytes());
+    p.extend_from_slice(&(raw(a.sqrt_a, -11) as u32).to_le_bytes());
+    p.extend_from_slice(&(raw(sc(a.omega0), -23) as i32).to_le_bytes());
+    p.extend_from_slice(&(raw(sc(a.w), -23) as i32).to_le_bytes());
+    p.extend_from_slice(&(raw(sc(a.m0), -23) as i32).to_le_bytes());
+    p.extend_from_slice(&(raw(a.af0, -20) as i16).to_le_bytes());
+    p.extend_from_slice(&(raw(a.af1, -38) as i16).to_le_bytes());
+    p.extend_from_slice(&[0, 0, 0, 0]);
+    Msg { class: ubx::CLS_MGA, id: ubx::MGA_GPS, payload: p }
+}
+
 // ---------------- Efemèrides ----------------
 
 /// Retorna (setmana mòdul 1024, toe en segons) d'un missatge AID-EPH complet.
@@ -260,11 +308,13 @@ pub fn ip_geolocate() -> Result<ApproxPos, String> {
 }
 
 /// Descarrega dades AssistNow Online (format AID per a u-blox 7 i anteriors).
-pub fn assistnow_online(token: &str, pos: Option<ApproxPos>) -> Result<Vec<Msg>, String> {
-    let mut url = format!(
-        "{ASSISTNOW_URL}?token={};gnss=gps;datatype=eph,alm,aux,pos;format=aid",
-        token.trim()
-    );
+/// `mga`: format MGA (M8/M10) amb tots els sistemes indicats; si no, format AID (u-blox 7, només GPS).
+pub fn assistnow_online(token: &str, pos: Option<ApproxPos>, mga: bool, gnss: &str) -> Result<Vec<Msg>, String> {
+    let mut url = if mga {
+        format!("{ASSISTNOW_URL}?token={};gnss={gnss};datatype=eph,alm,aux,pos;format=mga", token.trim())
+    } else {
+        format!("{ASSISTNOW_URL}?token={};gnss=gps;datatype=eph,alm,aux,pos;format=aid", token.trim())
+    };
     if let Some(p) = pos {
         url += &format!(";lat={:.4};lon={:.4};pacc={:.0}", p.lat, p.lon, p.acc_m.max(1000.0));
         if let Some(a) = p.alt {
@@ -373,6 +423,77 @@ mod tests {
         let af0 = (((w(7) >> 16) << 3) | ((w(7) >> 2) & 7)) as i32;
         let af0 = (af0 << 21 >> 21) as f64 * 2f64.powi(-20);
         assert!((af0 - 1.2e-4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mga_lengths() {
+        let a = Almanac {
+            prn: 7, health: 0, e: 0.01, toa: 61440.0, i0: 0.95, omega_dot: -8e-9,
+            sqrt_a: 5153.7, omega0: -2.5, w: 1.1, m0: 0.4, af0: -3e-5, af1: 0.0, week: 2446,
+        };
+        let m = mga_gps_alm(&a);
+        assert_eq!(m.payload.len(), 36);
+        assert_eq!(m.payload[2], 7);
+        assert_eq!(m.payload[6], (2446 & 0xFF) as u8);
+        assert_eq!(m.payload[7], 15); // 61440 / 4096
+        let m0 = i32::from_le_bytes(m.payload[24..28].try_into().unwrap()) as f64 * 2f64.powi(-23) * PI;
+        assert!((m0 - 0.4).abs() < 1e-6);
+        assert_eq!(mga_ini_time(2).payload.len(), 24);
+        assert_eq!(mga_ini_pos(ApproxPos { lat: 41.0, lon: 2.0, alt: None, acc_m: 1000.0 }).payload.len(), 20);
+    }
+
+    #[test]
+    fn gen_detection() {
+        let v = |hw: &str, pv: &str| vec!["SW x".to_string(), format!("HW {hw}"), pv.to_string()];
+        assert_eq!(ubx::Gen::from_mon_ver(&v("00070000", "PROTVER 14.00")), ubx::Gen::G7);
+        assert_eq!(ubx::Gen::from_mon_ver(&v("00080000", "PROTVER=18.00")), ubx::Gen::M8);
+        assert_eq!(ubx::Gen::from_mon_ver(&v("000A0000", "PROTVER=34.10")), ubx::Gen::M10);
+        assert_eq!(ubx::Gen::from_mon_ver(&v("????", "PROTVER=34.10")), ubx::Gen::M10);
+    }
+
+    #[test]
+    fn valset_roundtrip() {
+        let m = ubx::valset(&[(ubx::key::RATE_MEAS, 200), (ubx::key::SIGNAL_GLO_ENA, 1)]);
+        assert_eq!(m.payload.len(), 4 + 4 + 2 + 4 + 1);
+        let mut resp = vec![1u8, 0, 0, 0];
+        resp.extend_from_slice(&m.payload[4..]);
+        let v = ubx::parse_valget(&resp);
+        assert_eq!(v, vec![(ubx::key::RATE_MEAS, 200), (ubx::key::SIGNAL_GLO_ENA, 1)]);
+    }
+
+    #[test]
+    fn nav_sat_parse() {
+        // 2 satèl·lits: G5 en ús amb efemèride; E11 sense òrbita
+        let mut p = vec![0, 0, 0, 0, 1, 2, 0, 0];
+        let f1: u32 = 0x7 | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 11) | (1 << 12);
+        p.extend_from_slice(&[0, 5, 42, 37]);
+        p.extend_from_slice(&123i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&f1.to_le_bytes());
+        p.extend_from_slice(&[2, 11, 0, 0x91u8]); // elev -111 → desconeguda
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        let v = ubx::parse_nav_sat(&p);
+        assert_eq!(v.len(), 2);
+        assert!(v[0].used && v[0].eph && v[0].alm && v[0].gnss == 0 && v[0].svid == 5);
+        assert_eq!((v[0].cno, v[0].elev, v[0].azim), (42, Some(37), Some(123)));
+        assert_eq!((v[1].gnss, v[1].svid, v[1].elev), (2, 11, None));
+    }
+
+    #[test]
+    fn mon_rf_parse() {
+        let mut p = vec![0u8, 1, 0, 0];
+        let mut b = vec![0u8; 24];
+        b[1] = 0x01; // jamming: ok
+        b[2] = 2; // antena correcta
+        b[3] = 1; // alimentada
+        b[12..14].copy_from_slice(&88u16.to_le_bytes());
+        b[14..16].copy_from_slice(&5000u16.to_le_bytes());
+        b[16] = 7;
+        p.extend_from_slice(&b);
+        let h = ubx::parse_mon_rf(&p).unwrap();
+        assert_eq!((h.noise, h.agc, h.antenna_status, h.antenna_power, h.jam_ind), (88, 5000, 2, 1, 7));
     }
 
     #[test]

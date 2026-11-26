@@ -5,7 +5,7 @@ use crate::assist;
 use crate::config::{Config, LastFix};
 use crate::gpsd::{Link, Shared};
 use crate::state::{Level, Sat, State};
-use crate::ubx::{self, Restart, SbasMode, SvInfo};
+use crate::ubx::{self, Gen, Restart, SbasMode, SvStatus};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
@@ -49,16 +49,6 @@ fn gnss_color(g: u8) -> Color32 {
         5 => PINK,
         6 => ORANGE,
         _ => MUTED,
-    }
-}
-
-/// Número de satèl·lit tal com l'identifica UBX (NAV-SVINFO / AID).
-fn ubx_svid(s: &Sat) -> u32 {
-    match s.gnss {
-        1 if s.svid < 100 => s.svid + 100,
-        5 => s.svid + 192,
-        6 => s.svid + 64,
-        _ => s.svid,
     }
 }
 
@@ -121,6 +111,8 @@ pub struct App {
     /// mode de connexió desat (les opcions --direct/--gpsd no es desen)
     conn_saved: (String, String, u32),
     ports: Vec<String>,
+    /// esperant que l'usuari faci clic al mapa per marcar on és
+    mark_mode: bool,
 }
 
 impl App {
@@ -138,7 +130,7 @@ impl App {
             cc.egui_ctx.clone(),
         );
         let mut map_mem = MapMemory::default();
-        let _ = map_mem.set_zoom(if cfg.last_fix.is_some() { 15.0 } else { 8.0 });
+        let _ = map_mem.set_zoom(if cfg.last_fix.is_some() { 15.0 } else if cfg.manual_pos.is_some() { 12.0 } else { 8.0 });
 
         // almanac per a la predicció (memòria cau o descàrrega si és antic)
         let l = link.clone();
@@ -185,6 +177,7 @@ impl App {
                 (c.connection, c.serial_device, c.serial_baud)
             },
             ports: crate::gpsd::list_serial_ports(),
+            mark_mode: false,
         }
     }
 
@@ -208,6 +201,40 @@ impl App {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// Posició manual (escrita o marcada al mapa) com a posició aproximada.
+    fn manual_approx(&self) -> Option<ApproxPos> {
+        self.cfg.manual_pos.map(|(a, b, c)| ApproxPos {
+            lat: a,
+            lon: b,
+            alt: (!self.cfg.manual_from_map).then_some(c),
+            acc_m: self.cfg.manual_acc_m.unwrap_or(2_000.0),
+        })
+    }
+
+    /// Desa la posició marcada al mapa i, si cal, envia l'AGPS de seguida.
+    fn set_manual_from_map(&mut self, lat: f64, lon: f64, acc_m: f64) {
+        self.cfg.manual_pos = Some((lat, lon, 0.0));
+        self.cfg.manual_from_map = true;
+        self.cfg.manual_acc_m = Some(acc_m);
+        self.pos_source = PosSource::Manual;
+        self.manual = [format!("{lat:.5}"), format!("{lon:.5}"), String::new()];
+        self.mark_mode = false;
+        self.save_cfg();
+        let (has_fix, has_dev, busy) = {
+            let st = self.st.lock().unwrap();
+            (st.fix.has_fix(), st.device.is_some(), st.agps_busy)
+        };
+        let acc_txt = if acc_m >= 1000.0 { format!("±{:.1} km", acc_m / 1000.0) } else { format!("±{acc_m:.0} m") };
+        self.st.lock().unwrap().log(Level::Ok, format!("Posició aproximada marcada al mapa: {lat:.5}, {lon:.5} ({acc_txt})"));
+        self.status_msg = format!("Posició aproximada desada ({acc_txt}).");
+        if !has_fix && has_dev && !busy {
+            self.status_msg += " S'envia l'AGPS al receptor…";
+            self.run_agps(false);
+        } else if has_fix {
+            self.status_msg += " El receptor ja té posició pròpia.";
+        }
+    }
+
     fn approx_pos(&self) -> Option<ApproxPos> {
         let st = self.st.lock().unwrap();
         if st.fix.has_fix() {
@@ -215,14 +242,14 @@ impl App {
         }
         drop(st);
         match self.pos_source {
-            PosSource::Manual => self.cfg.manual_pos.map(|(a, b, c)| ApproxPos { lat: a, lon: b, alt: Some(c), acc_m: 2_000.0 }),
+            PosSource::Manual => self.manual_approx(),
             PosSource::Ip => None,
             PosSource::LastFix => self.cfg.last_fix.as_ref().map(|f| {
                 let age = chrono::Utc::now().timestamp() - f.unix;
                 ApproxPos { lat: f.lat, lon: f.lon, alt: f.alt, acc_m: if age < 86_400 { 1_000.0 } else { 10_000.0 } }
             }),
         }
-        .or_else(|| self.cfg.manual_pos.map(|(a, b, c)| ApproxPos { lat: a, lon: b, alt: Some(c), acc_m: 2_000.0 }))
+        .or_else(|| self.manual_approx())
     }
 
     fn run_agps(&self, force_alm: bool) {
@@ -431,7 +458,7 @@ fn meter(ui: &mut Ui, label: &str, frac: f32, text: String, color: Color32) {
 
 struct SkyData<'a> {
     sats: &'a [Sat],
-    svinfo: &'a HashMap<u32, SvInfo>,
+    svinfo: &'a HashMap<(u8, u32), SvStatus>,
     predicted: &'a [Predicted],
     trails: &'a HashMap<String, std::collections::VecDeque<(f64, f64)>>,
 }
@@ -522,7 +549,7 @@ fn sky_plot(ui: &mut Ui, size: f32, d: &SkyData) {
         );
         if let Some(h) = resp.hover_pos() {
             if h.distance(q) < rad {
-                let flags = d.svinfo.get(&ubx_svid(s));
+                let flags = d.svinfo.get(&(s.gnss, s.svid));
                 hovered = Some(format!(
                     "{} ({})\nAzimut {az:.0}°  Elevació {el:.0}°\nSenyal {:.0} dB-Hz{}\n{}",
                     s.label(),
@@ -555,7 +582,7 @@ fn sky_plot(ui: &mut Ui, size: f32, d: &SkyData) {
     }
 }
 
-fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<u32, SvInfo>) {
+fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<(u8, u32), SvStatus>) {
     let (resp, painter) = ui.allocate_painter(size, Sense::hover());
     let rect = resp.rect.shrink2(vec2(6.0, 4.0));
     let top = rect.top() + 16.0;
@@ -592,7 +619,7 @@ fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<u32, SvIn
             painter.text(pos2(x, bar.top() - 2.0), Align2::CENTER_BOTTOM, format!("{ss:.0}"), FontId::proportional(10.5), TEXT);
         }
         painter.text(pos2(x, bottom + 4.0), Align2::CENTER_TOP, s.label(), FontId::proportional(11.0), gnss_color(s.gnss));
-        if let Some(f) = svinfo.get(&ubx_svid(s)) {
+        if let Some(f) = svinfo.get(&(s.gnss, s.svid)) {
             let y = bottom + 20.0;
             let dot = |dx: f32, on: bool, c: Color32| {
                 if on {
@@ -616,6 +643,18 @@ fn signal_bars(ui: &mut Ui, size: Vec2, sats: &[Sat], svinfo: &HashMap<u32, SvIn
     }
     if let Some(t) = tip {
         resp.on_hover_text(t);
+    }
+}
+
+/// (satèl·lits GPS amb almanac, satèl·lits amb efemèride) segons el que diu el receptor.
+fn assist_counts(st: &State) -> (usize, usize) {
+    if st.generation.uses_mga() {
+        (
+            st.sv.iter().filter(|s| s.gnss == 0 && s.alm).count(),
+            st.sv.iter().filter(|s| s.eph).count(),
+        )
+    } else {
+        (st.rx_alm.len(), st.rx_eph.len())
     }
 }
 
@@ -902,12 +941,13 @@ impl App {
                 });
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Almanac al receptor: {}/32 · Efemèrides: {}", st.rx_alm.len(), st.rx_eph.len())).size(12.0).color(MUTED));
+            let (na, ne) = assist_counts(&st);
+            ui.label(RichText::new(format!("{} · almanac GPS: {na}/32 · efemèrides: {ne}", st.generation.label())).size(12.0).color(MUTED));
         });
     }
 
-    fn sky_inputs(&self, st: &State) -> (HashMap<u32, SvInfo>, Vec<Predicted>) {
-        let svinfo: HashMap<u32, SvInfo> = st.svinfo.iter().map(|s| (s.svid as u32, s.clone())).collect();
+    fn sky_inputs(&self, st: &State) -> (HashMap<(u8, u32), SvStatus>, Vec<Predicted>) {
+        let svinfo: HashMap<(u8, u32), SvStatus> = st.sv.iter().map(|s| ((s.gnss, s.svid), s.clone())).collect();
         let predicted = match self.observer_from(st) {
             Some((la, lo, h)) => agps::predict_visible(&st.almanac, la, lo, h),
             None => vec![],
@@ -918,6 +958,9 @@ impl App {
     fn observer_from(&self, st: &State) -> Option<(f64, f64, f64)> {
         if st.fix.has_fix() {
             return Some((st.fix.lat?, st.fix.lon?, st.fix.alt_hae.unwrap_or(0.0)));
+        }
+        if self.pos_source == PosSource::Manual && self.cfg.manual_pos.is_some() {
+            return self.cfg.manual_pos;
         }
         self.cfg
             .last_fix
@@ -948,6 +991,9 @@ impl App {
             });
         }
         ui.add_space(8.0);
+        if !self.status_msg.is_empty() {
+            ui.label(RichText::new(&self.status_msg).color(GREEN).size(12.0));
+        }
         self.map_view(ui, false);
     }
 
@@ -958,8 +1004,14 @@ impl App {
             (st.fix.clone(), pts, st.fix.eph)
         };
         let known = fix.has_fix() || self.cfg.last_fix.is_some() || self.cfg.manual_pos.is_some();
+        let manual = self.cfg.manual_pos.map(|(a, b, _)| lat_lon(a, b));
+        let manual_acc = self.cfg.manual_acc_m.unwrap_or(2_000.0);
+        let manual_is_center = !fix.has_fix() && self.pos_source == PosSource::Manual && manual.is_some();
+        let mark_mode = self.mark_mode;
         let center = if fix.has_fix() {
             lat_lon(fix.lat.unwrap(), fix.lon.unwrap())
+        } else if manual_is_center {
+            manual.unwrap()
         } else if let Some(f) = &self.cfg.last_fix {
             lat_lon(f.lat, f.lon)
         } else if let Some((a, b, _)) = self.cfg.manual_pos {
@@ -973,8 +1025,43 @@ impl App {
             .show(ui, |ui| {
                 let tiles: &mut HttpTiles = if self.cfg.map_topo { &mut self.tiles_topo } else { &mut self.tiles_osm };
                 let has = fix.has_fix();
-                let resp = Map::new(Some(tiles), &mut self.map_mem, center).show(ui, |ui, _resp, proj, _mem| {
+                let resp = Map::new(Some(tiles), &mut self.map_mem, center).show(ui, |ui, mresp, proj, _mem| {
                     let p = ui.painter();
+                    // posició aproximada marcada a mà (per a l'AGPS)
+                    if let Some(m) = manual {
+                        if !has {
+                            let q = proj.project(m).to_pos2();
+                            let r = manual_acc as f32 * proj.scale_pixel_per_meter(m);
+                            if r > 8.0 {
+                                p.circle_filled(q, r, ORANGE.gamma_multiply(0.12));
+                                p.circle_stroke(q, r, Stroke::new(1.0, ORANGE.gamma_multiply(0.7)));
+                            }
+                            p.line_segment([q, q - vec2(0.0, 22.0)], Stroke::new(2.5, ORANGE));
+                            p.circle_filled(q - vec2(0.0, 26.0), 7.0, ORANGE);
+                            p.circle_filled(q - vec2(0.0, 26.0), 2.5, Color32::WHITE);
+                            p.circle_filled(q, 2.5, ORANGE);
+                            p.text(
+                                q + vec2(10.0, -26.0),
+                                Align2::LEFT_CENTER,
+                                "posició aproximada (AGPS)",
+                                FontId::proportional(12.0),
+                                Color32::from_rgb(60, 40, 10),
+                            );
+                        }
+                    }
+                    // marcar on soc: clic (en mode marcar) o clic dret
+                    let mut marked = None;
+                    if mark_mode && mresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if (mark_mode && mresp.clicked()) || mresp.secondary_clicked() {
+                        if let Some(pt) = mresp.interact_pointer_pos() {
+                            let g = proj.unproject(pt.to_vec2());
+                            // incertesa segons el zoom: ~40 píxels del mapa
+                            let acc = (40.0 / proj.scale_pixel_per_meter(g) as f64).clamp(50.0, 50_000.0);
+                            marked = Some((g.y(), g.x(), acc));
+                        }
+                    }
                     if track.len() > 1 {
                         let line: Vec<Pos2> = track.iter().rev().map(|&(a, b)| proj.project(lat_lon(a, b)).to_pos2()).collect();
                         p.add(egui::Shape::line(line, Stroke::new(3.0, PURPLE)));
@@ -996,11 +1083,18 @@ impl App {
                         }
                         p.circle_filled(c, 9.0, Color32::WHITE);
                         p.circle_filled(c, 6.5, ACCENT);
-                    } else if known {
+                    } else if known && !manual_is_center {
                         p.circle_stroke(c, 9.0, Stroke::new(2.0, MUTED));
                         p.text(c + vec2(0.0, 14.0), Align2::CENTER_TOP, "última posició coneguda", FontId::proportional(12.0), Color32::from_rgb(40, 40, 40));
                     }
+                    marked
                 });
+                if let Some((la, lo, acc)) = resp.inner {
+                    self.set_manual_from_map(la, lo, acc);
+                }
+                if self.mark_mode && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.mark_mode = false;
+                }
                 // controls superposats
                 let r = resp.response.rect;
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min + vec2(10.0, 10.0), vec2(r.width() - 20.0, 40.0))));
@@ -1014,6 +1108,15 @@ impl App {
                     }
                     if self.map_mem.detached().is_some() && ui.add(mk("Centra a la posició")).clicked() {
                         self.map_mem.follow_my_position();
+                    }
+                    let mb = egui::Button::new(RichText::new(if self.mark_mode { "Fes clic on ets…" } else { "Marca on soc" }).color(if self.mark_mode { BG } else { TEXT }))
+                        .fill(if self.mark_mode { ORANGE } else { PANEL.gamma_multiply(0.92) });
+                    if ui
+                        .add(mb)
+                        .on_hover_text("Marca al mapa on ets aproximadament: el receptor rep aquesta posició per l'AGPS i troba abans els satèl·lits.\nTambé pots fer clic dret al mapa en qualsevol moment. Esc per cancel·lar.")
+                        .clicked()
+                    {
+                        self.mark_mode = !self.mark_mode;
                     }
                     if ui.add(mk(if self.cfg.map_topo { "Mapa: topogràfic" } else { "Mapa: OSM" })).clicked() {
                         self.cfg.map_topo = !self.cfg.map_topo;
@@ -1082,7 +1185,7 @@ impl App {
                             let mut list: Vec<&Sat> = st.sats.iter().collect();
                             list.sort_by(|a, b| b.ss.total_cmp(&a.ss).then(a.svid.cmp(&b.svid)));
                             for s in list {
-                                let f = svinfo.get(&ubx_svid(s));
+                                let f = svinfo.get(&(s.gnss, s.svid));
                                 ui.label(RichText::new(s.label()).strong().color(gnss_color(s.gnss)));
                                 ui.label(s.constellation());
                                 ui.label(opt(s.az.filter(|_| s.el.is_some()), 0, "°"));
@@ -1207,8 +1310,8 @@ impl App {
                 let (_, pred) = self.sky_inputs(&st);
                 (
                     st.agps_busy,
-                    st.rx_alm.len(),
-                    st.rx_eph.len(),
+                    assist_counts(&st).0,
+                    assist_counts(&st).1,
                     st.agps_summary.clone(),
                     st.agps_last,
                     pred,
@@ -1239,7 +1342,7 @@ impl App {
                     if ui.add_enabled(!busy, egui::Button::new("Descarrega almanac nou i envia")).clicked() {
                         self.run_agps(true);
                     }
-                    if ui.button("Comprova què té el receptor").clicked() {
+                    if !self.st.lock().unwrap().generation.uses_mga() && ui.button("Comprova què té el receptor").clicked() {
                         let l = self.link.clone();
                         std::thread::spawn(move || l.poll_aid());
                     }
@@ -1273,7 +1376,7 @@ impl App {
                         None => "Última posició coneguda (encara cap)".into(),
                     },
                 );
-                ui.radio_value(&mut self.pos_source, PosSource::Manual, "Manual");
+                ui.radio_value(&mut self.pos_source, PosSource::Manual, "Manual (escriu-la aquí o marca-la al mapa amb «Marca on soc» o clic dret)");
                 if self.pos_source == PosSource::Manual {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Lat");
@@ -1286,6 +1389,8 @@ impl App {
                             let p = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok();
                             if let (Some(a), Some(b)) = (p(&self.manual[0]), p(&self.manual[1])) {
                                 self.cfg.manual_pos = Some((a, b, p(&self.manual[2]).unwrap_or(0.0)));
+                                self.cfg.manual_from_map = p(&self.manual[2]).is_none();
+                                self.cfg.manual_acc_m = None;
                                 self.save_cfg();
                             }
                         }
@@ -1330,7 +1435,7 @@ impl App {
     }
 
     fn tab_receiver(&mut self, ui: &mut Ui) {
-        let (ver, dev, gnss, sbas, nav5, navx5, rate) = {
+        let (ver, dev, gnss, sbas, nav5, navx5, rate, generation, valcfg) = {
             let st = self.st.lock().unwrap();
             (
                 st.mon_ver.clone(),
@@ -1340,8 +1445,53 @@ impl App {
                 st.cfg_nav5.clone(),
                 st.cfg_navx5.clone(),
                 st.cfg_rate.clone(),
+                st.generation,
+                st.valcfg.clone(),
             )
         };
+        use ubx::key as K;
+        let kv_get = |k: u32| valcfg.get(&k).copied();
+        let vs = generation.uses_valset();
+        // valors actuals, independents de la generació
+        let sys_keys: [(u8, u32); 6] = [
+            (0, K::SIGNAL_GPS_ENA),
+            (2, K::SIGNAL_GAL_ENA),
+            (3, K::SIGNAL_BDS_ENA),
+            (6, K::SIGNAL_GLO_ENA),
+            (5, K::SIGNAL_QZSS_ENA),
+            (1, K::SIGNAL_SBAS_ENA),
+        ];
+        let available: Vec<u8> = if vs {
+            sys_keys.iter().filter(|(_, k)| valcfg.contains_key(k)).map(|x| x.0).collect()
+        } else {
+            gnss.iter().map(|b| b.gnss_id).collect()
+        };
+        let enabled: Vec<u8> = if vs {
+            sys_keys.iter().filter(|(_, k)| kv_get(*k).unwrap_or(0) != 0).map(|x| x.0).collect()
+        } else {
+            gnss.iter().filter(|b| b.enabled).map(|b| b.gnss_id).collect()
+        };
+        let sbas_cur = if vs {
+            match (kv_get(K::SIGNAL_SBAS_ENA), kv_get(K::SBAS_PRNSCANMASK)) {
+                (Some(0), _) => Some(SbasMode::Off),
+                (Some(_), Some(0)) => Some(SbasMode::Auto),
+                (Some(_), Some(_)) => Some(SbasMode::Egnos),
+                _ => None,
+            }
+        } else {
+            sbas.as_ref().map(|p| {
+                if p[0] & 1 == 0 {
+                    SbasMode::Off
+                } else if ubx::u32le(p, 4) == 0 {
+                    SbasMode::Auto
+                } else {
+                    SbasMode::Egnos
+                }
+            })
+        };
+        let dyn_cur: Option<u8> = if vs { kv_get(K::NAVSPG_DYNMODEL).map(|v| v as u8) } else { nav5.as_ref().map(|p| p[2]) };
+        let rate_cur: Option<u16> = if vs { kv_get(K::RATE_MEAS).map(|v| v as u16) } else { rate.as_ref().map(|p| ubx::u16le(p, 0)) };
+        let aop_cur: Option<bool> = if vs { kv_get(K::ANA_USE_ANA).map(|v| v != 0) } else { navx5.as_ref().map(|p| p[27] & 1 == 1) };
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             card(ui, "Connexió", |ui| {
                 let running_direct = self.st.lock().unwrap().direct;
@@ -1401,6 +1551,7 @@ impl App {
                         kv(ui, "Controlador", d.driver.clone());
                         kv(ui, "Velocitat sèrie", format!("{} bps", d.bps));
                     }
+                    kv(ui, "Generació", generation.label().to_string());
                     for (i, v) in ver.iter().enumerate() {
                         kv(ui, if i == 0 { "Versió" } else { "" }, v.clone());
                     }
@@ -1414,35 +1565,59 @@ impl App {
             });
             ui.add_space(8.0);
             card(ui, "Sistemes GNSS", |ui| {
-                ui.label(RichText::new("El u-blox 7 pot seguir GPS (amb QZSS i SBAS) o GLONASS, però no tots dos alhora.").color(MUTED));
-                let gps_on = gnss.iter().any(|b| b.gnss_id == 0 && b.enabled);
-                let glo_on = gnss.iter().any(|b| b.gnss_id == 6 && b.enabled);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(gps_on && !glo_on, "GPS + QZSS + SBAS").clicked() && !(gps_on && !glo_on) {
-                        self.set_gnss(&[0, 1, 5]);
+                match generation {
+                    Gen::M8 | Gen::M10 => {
+                        ui.label(
+                            RichText::new(if generation == Gen::M8 {
+                                "El u-blox M8 pot seguir fins a 3 sistemes principals alhora (p. ex. GPS + Galileo + GLONASS)."
+                            } else {
+                                "El u-blox M10 pot seguir fins a 4 sistemes alhora; el receptor rebutja les combinacions no vàlides."
+                            })
+                            .color(MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, name) in [(0u8, "GPS"), (2, "Galileo"), (3, "BeiDou"), (6, "GLONASS"), (5, "QZSS"), (1, "SBAS")] {
+                                if !available.contains(&id) {
+                                    continue;
+                                }
+                                let mut on = enabled.contains(&id);
+                                if ui.checkbox(&mut on, name).changed() {
+                                    let mut set: Vec<u8> = enabled.iter().copied().filter(|x| *x != id).collect();
+                                    if on {
+                                        set.push(id);
+                                    }
+                                    self.set_systems(generation, &set);
+                                }
+                            }
+                            if available.is_empty() {
+                                ui.label(RichText::new("(configuració no llegida)").color(MUTED));
+                            }
+                        });
                     }
-                    if ui.selectable_label(glo_on && !gps_on, "GLONASS").clicked() && !(glo_on && !gps_on) {
-                        self.set_gnss(&[6]);
+                    _ => {
+                        ui.label(RichText::new("El u-blox 7 pot seguir GPS (amb QZSS i SBAS) o GLONASS, però no tots dos alhora.").color(MUTED));
+                        let gps_on = enabled.contains(&0);
+                        let glo_on = enabled.contains(&6);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(gps_on && !glo_on, "GPS + QZSS + SBAS").clicked() && !(gps_on && !glo_on) {
+                                self.set_systems(generation, &[0, 1, 5]);
+                            }
+                            if ui.selectable_label(glo_on && !gps_on, "GLONASS").clicked() && !(glo_on && !gps_on) {
+                                self.set_systems(generation, &[6]);
+                            }
+                            if gnss.is_empty() {
+                                ui.label(RichText::new("(configuració no llegida)").color(MUTED));
+                            }
+                        });
                     }
-                    if gnss.is_empty() {
-                        ui.label(RichText::new("(configuració no llegida)").color(MUTED));
-                    }
-                });
+                }
                 ui.add_space(4.0);
-                let cur = sbas.as_ref().map(|p| {
-                    if p[0] & 1 == 0 {
-                        SbasMode::Off
-                    } else if ubx::u32le(p, 4) == 0 {
-                        SbasMode::Auto
-                    } else {
-                        SbasMode::Egnos
-                    }
-                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("SBAS (correccions per satèl·lit):");
                     for (m, t) in [(SbasMode::Off, "Desactivat"), (SbasMode::Auto, "Automàtic"), (SbasMode::Egnos, "EGNOS (Europa)")] {
-                        if ui.selectable_label(cur == Some(m), t).clicked() && cur != Some(m) {
-                            self.send(ubx::cfg_sbas(m), &format!("SBAS: {t}"));
+                        if ui.selectable_label(sbas_cur == Some(m), t).clicked() && sbas_cur != Some(m) {
+                            let msg = if vs { ubx::valset_sbas(m) } else { ubx::cfg_sbas(m) };
+                            self.send(msg, &format!("SBAS: {t}"));
                         }
                     }
                 });
@@ -1459,7 +1634,7 @@ impl App {
                     (7, "Aeri < 2g"),
                     (8, "Aeri < 4g"),
                 ];
-                let cur = nav5.as_ref().map(|p| p[2]);
+                let cur = dyn_cur;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Model dinàmic:");
                     egui::ComboBox::from_id_salt("dyn")
@@ -1467,29 +1642,33 @@ impl App {
                         .show_ui(ui, |ui| {
                             for (id, t) in models {
                                 if ui.selectable_label(cur == Some(id), t).clicked() && cur != Some(id) {
-                                    self.send(ubx::cfg_nav5_dyn(id), &format!("Model dinàmic: {t}"));
+                                    let msg = if vs { ubx::valset(&[(K::NAVSPG_DYNMODEL, id as u64)]) } else { ubx::cfg_nav5_dyn(id) };
+                                    self.send(msg, &format!("Model dinàmic: {t}"));
                                 }
                             }
                         });
                     ui.label(RichText::new("«Estacionari» millora la precisió si el receptor no es mou.").color(MUTED).size(12.0));
                 });
-                let cur_rate = rate.as_ref().map(|p| ubx::u16le(p, 0));
+                let cur_rate = rate_cur;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Freqüència d'actualització:");
                     for (ms, t) in [(1000u16, "1 Hz"), (500, "2 Hz"), (250, "4 Hz"), (200, "5 Hz")] {
                         if ui.selectable_label(cur_rate == Some(ms), t).clicked() && cur_rate != Some(ms) {
-                            self.send(ubx::cfg_rate(ms), &format!("Freqüència {t}"));
+                            let msg = if vs { ubx::valset(&[(K::RATE_MEAS, ms as u64)]) } else { ubx::cfg_rate(ms) };
+                            self.send(msg, &format!("Freqüència {t}"));
                         }
                     }
                 });
-                if let Some(p) = &navx5 {
-                    let mut aop = p[27] & 1 == 1;
+                if let Some(mut aop) = aop_cur {
                     if ui
                         .checkbox(&mut aop, "AssistNow Autonomous (el receptor prediu òrbites a partir de les efemèrides rebudes)")
                         .changed()
                     {
-                        if let Some(m) = ubx::cfg_navx5_modify(p, Some(aop), None) {
-                            self.send(m, if aop { "AOP activat" } else { "AOP desactivat" });
+                        let label = if aop { "AOP activat" } else { "AOP desactivat" };
+                        if vs {
+                            self.send(ubx::valset(&[(K::ANA_USE_ANA, aop as u64)]), label);
+                        } else if let Some(m) = navx5.as_deref().and_then(|p| ubx::cfg_navx5_modify(p, Some(aop), None)) {
+                            self.send(m, label);
                         }
                     }
                 }
@@ -1520,7 +1699,7 @@ impl App {
                         self.send(ubx::cfg_save(), "Desar configuració");
                     }
                     ui.label(
-                        RichText::new("Molts receptors USB de u-blox 7 no tenen flash ni bateria: la configuració es perd en desconnectar-los.")
+                        RichText::new("Molts receptors USB barats no tenen flash ni bateria: la configuració es perd en desconnectar-los.")
                             .color(MUTED)
                             .size(12.0),
                     );
@@ -1529,9 +1708,29 @@ impl App {
         });
     }
 
-    fn set_gnss(&self, enable: &[u8]) {
-        let cur = self.st.lock().unwrap().cfg_gnss.clone();
-        if let Some(m) = cur.as_deref().and_then(|p| ubx::cfg_gnss_modify(p, enable)) {
+    /// Activa exactament els sistemes indicats (gnssId) segons la generació del receptor.
+    fn set_systems(&self, generation: Gen, enable: &[u8]) {
+        let msg = if generation.uses_valset() {
+            use ubx::key as K;
+            let known = self.st.lock().unwrap().valcfg.clone();
+            let items: Vec<(u32, u64)> = [
+                (0u8, K::SIGNAL_GPS_ENA),
+                (2, K::SIGNAL_GAL_ENA),
+                (3, K::SIGNAL_BDS_ENA),
+                (6, K::SIGNAL_GLO_ENA),
+                (5, K::SIGNAL_QZSS_ENA),
+                (1, K::SIGNAL_SBAS_ENA),
+            ]
+            .into_iter()
+            .filter(|(_, k)| known.contains_key(k))
+            .map(|(id, k)| (k, enable.contains(&id) as u64))
+            .collect();
+            Some(ubx::valset(&items))
+        } else {
+            let cur = self.st.lock().unwrap().cfg_gnss.clone();
+            cur.as_deref().and_then(|p| ubx::cfg_gnss_modify(p, enable))
+        };
+        if let Some(m) = msg {
             self.send(m, "Canvi de sistemes GNSS");
             self.st.lock().unwrap().start_ttff("canvi de GNSS");
         }

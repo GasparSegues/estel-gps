@@ -1,6 +1,14 @@
 # Estel GPS
 
-Monitor GNSS i assistent AGPS per a receptors u-blox (provat amb u-blox 7, USB `1546:01a7`), escrit en Rust (egui).
+Monitor GNSS i assistent AGPS per a receptors u-blox, escrit en Rust (egui).
+
+| Receptor | Configuració | Assistència | Satèl·lits / RF | Estat |
+|---|---|---|---|---|
+| u-blox 7 | missatges CFG clàssics | AID (AID-INI/ALM/EPH) | NAV-SVINFO, MON-HW | provat amb maquinari real |
+| u-blox M8 | missatges CFG clàssics | MGA (MGA-INI, MGA-GPS-ALM, MGA-DBD) | NAV-SAT, MON-HW | segons especificació |
+| u-blox M10 / F9 | claus CFG-VALSET/VALGET | MGA | NAV-SAT, MON-RF | segons especificació |
+
+La generació es detecta automàticament amb MON-VER.
 Dos modes de connexió (pestanya **Receptor → Connexió**, o `--gpsd` / `--direct[=/dev/ttyACM0]` per línia d'ordres):
 
 - **gpsd** (`127.0.0.1:2947`): llegeix la posició i els satèl·lits en JSON i parla UBX amb el receptor a través de
@@ -14,6 +22,8 @@ Dos modes de connexió (pestanya **Receptor → Connexió**, o `--gpsd` / `--dir
 - **Tauler**: vista del cel, barres de senyal (amb indicador d'efemèride/almanac per satèl·lit) i mapa.
 - **Mapa** (OpenStreetMap / OpenTopoMap): posició, cercle de precisió, rumb, gravació de traça i exportació GPX
   (a `~/Documents/Estel GPS/`).
+  Amb **«Marca on soc»** (o clic dret) es marca la posició aproximada per a l'AGPS; la incertesa depèn del zoom
+  i, si el receptor encara no té posició, l'assistència s'envia immediatament.
 - **Cel**: satèl·lits rebuts + **previsió dels satèl·lits GPS sobre l'horitzó** calculada a partir de l'almanac
   (serveix per veure si l'antena veu el cel encara que no hi hagi senyal).
 - **Senyal**: historial de 15 min del senyal (dB-Hz) per satèl·lit.
@@ -22,12 +32,31 @@ Dos modes de connexió (pestanya **Receptor → Connexió**, o `--gpsd` / `--dir
   - hora del sistema (NTP) + posició aproximada → `UBX-AID-INI`
   - almanac GPS descarregat de USCG Navcen (YUMA) i codificat a `UBX-AID-ALM`
   - efemèrides d'u-blox **AssistNow Online** si hi poses un testimoni (gratuït a Thingstream)
-  - **memòria cau d'efemèrides**: cada 10 min desa les del receptor i les restaura en reconnectar-lo (< 4 h)
+  - **memòria cau**: cada 10 min desa les efemèrides (u-blox 7) o la base de dades de navegació MGA-DBD (M8/M10)
+    i les restaura en reconnectar el receptor (< 4 h)
   - verificació: confirmacions ACK i lectura del que realment té el receptor
   - execució automàtica en connectar el receptor
-- **Receptor**: GPS ⇄ GLONASS, SBAS/EGNOS, model dinàmic, freqüència 1–5 Hz, AssistNow Autonomous,
+- **Receptor**: sistemes GNSS (u-blox 7: GPS ⇄ GLONASS; M8/M10: GPS, Galileo, BeiDou, GLONASS, QZSS i SBAS
+  combinables), SBAS/EGNOS, model dinàmic, freqüència 1–5 Hz, AssistNow Autonomous,
   reinici calent/tebi/fred amb mesura del **TTFF**, desar configuració.
 - Indicadors de maquinari (MON-HW): AGC, soroll, interferència i estat de l'antena.
+
+## Descarregar (AppImage)
+
+La manera més fàcil és baixar l'AppImage de la pàgina de
+[versions](https://github.com/GasparSegues/estel-gps/releases/latest). Funciona en qualsevol Linux x86_64
+amb glibc 2.28 o posterior (Ubuntu 20.04+, Debian 10+, Fedora 29+…):
+
+```sh
+chmod +x Estel-GPS-*-x86_64.AppImage
+./Estel-GPS-*-x86_64.AppImage
+```
+
+Si dona un error de FUSE (Ubuntu 22.04+ sense `libfuse2`), instal·leu `libfuse2` o executeu-la amb
+`--appimage-extract-and-run`. Per a la connexió directa al port sèrie cal ser al grup `dialout`
+(Debian/Ubuntu) o `uucp` (Arch).
+
+Per generar-la: `packaging/build-appimage.sh` (cal `cargo-zigbuild`; compila contra glibc 2.28).
 
 ## Compilar i instal·lar
 

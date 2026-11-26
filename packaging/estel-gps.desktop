@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Estel GPS
+GenericName=Monitor GPS i AGPS
+Comment=Posició, satèl·lits i assistència AGPS per al receptor GPS USB
+Exec=estel-gps
+Icon=estel-gps
+Terminal=false
+Categories=Utility;Science;Geography;
+Keywords=gps;gnss;satèl·lits;agps;ublox;mapa;
+StartupWMClass=estel-gps

@@ -1,10 +1,14 @@
 //! Procés AGPS complet: temps + posició + almanac + efemèrides, i verificació posterior.
+//!
+//! * u-blox 7: missatges AID (AID-INI, AID-ALM, AID-EPH, AID-HUI).
+//! * u-blox M8 / M10: missatges MGA (MGA-INI, MGA-GPS-ALM, AssistNow en format MGA) i
+//!   memòria cau amb la base de dades de navegació del receptor (MGA-DBD).
 
 use crate::agps::{self, ApproxPos};
 use crate::config::{self, AidCache};
 use crate::gpsd::Link;
 use crate::state::Level;
-use crate::ubx::{self, Msg};
+use crate::ubx::{self, Gen, Msg};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
@@ -42,19 +46,53 @@ pub fn load_almanac(link: &Link, force: bool) -> Vec<agps::Almanac> {
     alm
 }
 
-pub fn run(link: Link, opts: Options) {
-    {
-        let mut st = link.state.lock().unwrap();
-        if st.agps_busy {
-            return;
+/// Sistemes actius per demanar a AssistNow (format del servei: gps,glo,gal,bds,qzss).
+fn assistnow_gnss(link: &Link, generation: Gen) -> String {
+    let st = link.state.lock().unwrap();
+    let mut v: Vec<&str> = Vec::new();
+    if generation.uses_valset() {
+        use ubx::key::*;
+        for (k, n) in [
+            (SIGNAL_GPS_ENA, "gps"),
+            (SIGNAL_GLO_ENA, "glo"),
+            (SIGNAL_GAL_ENA, "gal"),
+            (SIGNAL_BDS_ENA, "bds"),
+            (SIGNAL_QZSS_ENA, "qzss"),
+        ] {
+            if st.valcfg.get(&k).copied().unwrap_or(0) != 0 {
+                v.push(n);
+            }
         }
-        st.agps_busy = true;
-        st.aid_acks = 0;
-        st.aid_naks = 0;
-        st.log(Level::Info, "Inici de l'assistència AGPS");
+    } else {
+        for b in st.gnss_blocks.iter().filter(|b| b.enabled) {
+            match b.gnss_id {
+                0 => v.push("gps"),
+                2 => v.push("gal"),
+                3 => v.push("bds"),
+                5 => v.push("qzss"),
+                6 => v.push("glo"),
+                _ => {}
+            }
+        }
     }
+    if v.is_empty() {
+        "gps,gal,glo,bds,qzss".into()
+    } else {
+        v.join(",")
+    }
+}
 
-    // 1. Demanar ACK per als missatges AID (per poder verificar-los)
+/// Activa les confirmacions del receptor per als missatges d'assistència.
+fn enable_ack_aiding(link: &Link, generation: Gen) {
+    if generation.uses_valset() {
+        let on = link.state.lock().unwrap().valcfg.get(&ubx::key::NAVSPG_ACKAIDING).copied() == Some(1);
+        if !on {
+            link.send(&ubx::valset(&[(ubx::key::NAVSPG_ACKAIDING, 1)]), "Activar confirmació d'aiding", true);
+            std::thread::sleep(Duration::from_millis(300));
+            link.send(&ubx::valget(&ubx::key::READ), "poll", false);
+        }
+        return;
+    }
     let navx5 = link.state.lock().unwrap().cfg_navx5.clone();
     if let Some(p) = navx5 {
         if p.get(17) != Some(&1) {
@@ -65,6 +103,31 @@ pub fn run(link: Link, opts: Options) {
             }
         }
     }
+}
+
+pub fn run(link: Link, opts: Options) {
+    {
+        let mut st = link.state.lock().unwrap();
+        if st.agps_busy {
+            return;
+        }
+        st.agps_busy = true;
+        st.aid_acks = 0;
+        st.aid_naks = 0;
+    }
+    let generation = match link.generation() {
+        Gen::Unknown => link.detect_gen(2000),
+        g => g,
+    };
+    let mga = generation.uses_mga();
+    log(
+        &link,
+        Level::Info,
+        format!("Inici de l'assistència AGPS ({}, missatges {})", generation.label(), if mga { "MGA" } else { "AID" }),
+    );
+
+    // 1. Demanar ACK per als missatges d'assistència (per poder verificar-los)
+    enable_ack_aiding(&link, generation);
 
     // 2. Posició aproximada
     let mut pos = opts.pos;
@@ -81,23 +144,33 @@ pub fn run(link: Link, opts: Options) {
 
     // 3. Temps + posició
     let ntp = agps::ntp_synced();
-    let tacc = if ntp { 1000 } else { 10_000 };
+    let tacc_s: u16 = if ntp { 1 } else { 10 };
     let mut sent = 0usize;
-    if link.send(&agps::aid_ini(pos, tacc), "AID-INI", true) {
+    let ok = if mga {
+        let mut ok = link.send(&agps::mga_ini_time(tacc_s), "MGA-INI-TIME", false);
+        if let Some(p) = pos {
+            std::thread::sleep(Duration::from_millis(30));
+            ok &= link.send(&agps::mga_ini_pos(p), "MGA-INI-POS", false);
+            sent += 1;
+        }
+        ok
+    } else {
+        link.send(&agps::aid_ini(pos, tacc_s as u32 * 1000), "AID-INI", true)
+    };
+    if ok {
         sent += 1;
         log(
             &link,
             Level::Ok,
             match pos {
                 Some(p) => format!(
-                    "Temps (±{} s{}) i posició ({:.4}, {:.4} ±{:.0} km) enviats",
-                    tacc / 1000,
+                    "Temps (±{tacc_s} s{}) i posició ({:.4}, {:.4} ±{:.0} km) enviats",
                     if ntp { ", NTP" } else { ", sense NTP" },
                     p.lat,
                     p.lon,
                     p.acc_m / 1000.0
                 ),
-                None => format!("Temps enviat (±{} s); cap posició aproximada disponible", tacc / 1000),
+                None => format!("Temps enviat (±{tacc_s} s); cap posició aproximada disponible"),
             },
         );
     }
@@ -106,11 +179,15 @@ pub fn run(link: Link, opts: Options) {
     // 4. Efemèrides via AssistNow Online (si hi ha testimoni)
     let mut have_online = false;
     if !opts.token.trim().is_empty() {
-        log(&link, Level::Info, "Descarregant AssistNow Online (u-blox)…");
-        match agps::assistnow_online(&opts.token, pos) {
+        let gnss = if mga { assistnow_gnss(&link, generation) } else { "gps".into() };
+        log(&link, Level::Info, format!("Descarregant AssistNow Online (u-blox, {gnss})…"));
+        match agps::assistnow_online(&opts.token, pos, mga, &gnss) {
             Ok(msgs) => {
-                let neph = msgs.iter().filter(|m| m.id == ubx::AID_EPH).count();
-                let n = link.send_many(&msgs, true);
+                let neph = msgs
+                    .iter()
+                    .filter(|m| (m.class == ubx::CLS_AID && m.id == ubx::AID_EPH) || (m.class == ubx::CLS_MGA && m.payload.first() == Some(&0x01) && m.id != ubx::MGA_INI))
+                    .count();
+                let n = link.send_many(&msgs, !mga);
                 sent += n;
                 have_online = neph > 0;
                 log(&link, Level::Ok, format!("AssistNow: {n} missatges enviats ({neph} efemèrides)"));
@@ -119,53 +196,75 @@ pub fn run(link: Link, opts: Options) {
         }
     }
 
-    // 5. Almanac
+    // 5. Almanac GPS
     if !have_online {
         let alm = load_almanac(&link, opts.force_alm_download);
         if alm.is_empty() {
             log(&link, Level::Warn, "Cap almanac disponible");
         } else {
-            let msgs: Vec<Msg> = alm.iter().map(agps::aid_alm).collect();
-            let n = link.send_many(&msgs, true);
+            let msgs: Vec<Msg> = alm.iter().map(|a| if mga { agps::mga_gps_alm(a) } else { agps::aid_alm(a) }).collect();
+            let n = link.send_many(&msgs, !mga);
             sent += n;
             log(&link, Level::Ok, format!("Almanac de {n} satèl·lits enviat (setmana GPS {})", alm[0].week));
         }
     }
 
-    // 6. Efemèrides desades
+    // 6. Dades desades del receptor
     if !have_online && opts.use_cache {
         let cache = AidCache::load();
-        let msgs: Vec<Msg> = cache
-            .eph
-            .iter()
-            .filter_map(|h| config::unhex(h))
-            .filter(|p| agps::eph_usable(p))
-            .map(|p| Msg { class: ubx::CLS_AID, id: ubx::AID_EPH, payload: p })
-            .collect();
-        if !msgs.is_empty() {
-            if let Some(h) = cache.hui.as_deref().and_then(config::unhex) {
-                link.send(&Msg { class: ubx::CLS_AID, id: ubx::AID_HUI, payload: h }, "AID-HUI", true);
+        if mga {
+            let age = chrono::Utc::now().timestamp() - cache.dbd_unix;
+            let hw = link.state.lock().unwrap().mon_ver.get(1).cloned().unwrap_or_default();
+            if !cache.dbd.is_empty() && age < 4 * 3600 && cache.dbd_hw == hw {
+                let msgs: Vec<Msg> = cache
+                    .dbd
+                    .iter()
+                    .filter_map(|h| config::unhex(h))
+                    .map(|p| Msg { class: ubx::CLS_MGA, id: ubx::MGA_DBD, payload: p })
+                    .collect();
+                let n = link.send_many(&msgs, false);
+                sent += n;
+                log(&link, Level::Ok, format!("Base de dades de navegació restaurada ({n} blocs, de fa {} min)", age / 60));
+            } else if !cache.dbd.is_empty() {
+                log(&link, Level::Info, "La base de dades de navegació desada és antiga o d'un altre receptor");
             }
-            let n = link.send_many(&msgs, true);
-            sent += n;
-            log(&link, Level::Ok, format!("{n} efemèrides vigents restaurades de la memòria cau"));
-        } else if !cache.eph.is_empty() {
-            log(&link, Level::Info, "Les efemèrides desades ja han caducat (> 4 h)");
+        } else {
+            let msgs: Vec<Msg> = cache
+                .eph
+                .iter()
+                .filter_map(|h| config::unhex(h))
+                .filter(|p| agps::eph_usable(p))
+                .map(|p| Msg { class: ubx::CLS_AID, id: ubx::AID_EPH, payload: p })
+                .collect();
+            if !msgs.is_empty() {
+                if let Some(h) = cache.hui.as_deref().and_then(config::unhex) {
+                    link.send(&Msg { class: ubx::CLS_AID, id: ubx::AID_HUI, payload: h }, "AID-HUI", true);
+                }
+                let n = link.send_many(&msgs, true);
+                sent += n;
+                log(&link, Level::Ok, format!("{n} efemèrides vigents restaurades de la memòria cau"));
+            } else if !cache.eph.is_empty() {
+                log(&link, Level::Info, "Les efemèrides desades ja han caducat (> 4 h)");
+            }
         }
     }
 
     // 7. Verificació
     std::thread::sleep(Duration::from_millis(1500));
-    link.poll_aid();
+    if !mga {
+        link.poll_aid();
+    }
     std::thread::sleep(Duration::from_secs(3));
     let mut st = link.state.lock().unwrap();
+    let (nalm, neph) = if mga {
+        let gps = st.sv.iter().filter(|s| s.gnss == 0);
+        (gps.clone().filter(|s| s.alm).count(), st.sv.iter().filter(|s| s.eph).count())
+    } else {
+        (st.rx_alm.len(), st.rx_eph.len())
+    };
     let summary = format!(
-        "{} missatges enviats · {} ACK / {} NAK · al receptor: {} almanacs, {} efemèrides",
-        sent,
-        st.aid_acks,
-        st.aid_naks,
-        st.rx_alm.len(),
-        st.rx_eph.len()
+        "{} missatges enviats · {} acceptats / {} rebutjats · al receptor: {} almanacs GPS, {} efemèrides",
+        sent, st.aid_acks, st.aid_naks, nalm, neph
     );
     let lvl = if st.aid_naks > 0 { Level::Warn } else { Level::Ok };
     st.log(lvl, format!("AGPS completat: {summary}"));
@@ -177,21 +276,32 @@ pub fn run(link: Link, opts: Options) {
     }
 }
 
-/// Llegeix les efemèrides del receptor i desa les vigents a disc (per a la propera arrencada).
+/// Desa les dades de navegació del receptor per restaurar-les a la propera connexió.
+/// u-blox 7: efemèrides (AID-EPH) vigents. M8/M10: base de dades de navegació (MGA-DBD).
 pub fn save_cache(link: &Link) -> usize {
+    let mga = link.generation().uses_mga();
     link.poll_aid();
     std::thread::sleep(Duration::from_secs(4));
-    let st = link.state.lock().unwrap();
-    let eph: Vec<String> = st
-        .rx_eph
-        .values()
-        .filter(|p| agps::eph_usable(p))
-        .map(|p| config::hex(p))
-        .collect();
+    let mut st = link.state.lock().unwrap();
+    let mut cache = AidCache::load();
+    if mga {
+        st.dbd_collect = false;
+        let n = st.dbd.len();
+        if n > 0 {
+            cache.dbd = st.dbd.iter().map(|p| config::hex(p)).collect();
+            cache.dbd_unix = chrono::Utc::now().timestamp();
+            cache.dbd_hw = st.mon_ver.get(1).cloned().unwrap_or_default();
+            cache.save();
+        }
+        return n;
+    }
+    let eph: Vec<String> = st.rx_eph.values().filter(|p| agps::eph_usable(p)).map(|p| config::hex(p)).collect();
     let n = eph.len();
     if n > 0 {
-        AidCache { saved_unix: chrono::Utc::now().timestamp(), eph, hui: st.rx_hui.as_deref().map(config::hex) }
-            .save();
+        cache.saved_unix = chrono::Utc::now().timestamp();
+        cache.eph = eph;
+        cache.hui = st.rx_hui.as_deref().map(config::hex);
+        cache.save();
     }
     n
 }

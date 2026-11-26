@@ -1,6 +1,6 @@
 //! Estat compartit entre els fils de comunicació i la interfície.
 
-use crate::ubx::{GnssBlock, MonHw, SvInfo};
+use crate::ubx::{Gen, GnssBlock, MonHw, SvStatus};
 use chrono::{DateTime, Local};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -134,7 +134,15 @@ pub struct State {
     pub fix: Fix,
     pub dops: Dops,
     pub sats: Vec<Sat>,
-    pub svinfo: Vec<SvInfo>,
+    /// Estat per satèl·lit (NAV-SVINFO a u-blox 7, NAV-SAT a M8/M10)
+    pub sv: Vec<SvStatus>,
+    pub has_nav_sat: bool,
+    pub generation: Gen,
+    /// Configuració per claus llegida (M10/F9)
+    pub valcfg: BTreeMap<u32, u64>,
+    /// Base de dades de navegació (MGA-DBD) recollida del receptor
+    pub dbd: Vec<Vec<u8>>,
+    pub dbd_collect: bool,
     pub monhw: Option<MonHw>,
     pub log: VecDeque<LogEntry>,
 

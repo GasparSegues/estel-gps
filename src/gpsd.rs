@@ -77,6 +77,24 @@ impl Link {
         link
     }
 
+    pub fn generation(&self) -> ubx::Gen {
+        self.state.lock().unwrap().generation
+    }
+
+    /// Demana MON-VER i espera (fins a `ms`) que se'n detecti la generació.
+    pub fn detect_gen(&self, ms: u64) -> ubx::Gen {
+        self.send(&ubx::poll(ubx::CLS_MON, ubx::MON_VER), "poll", false);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            let g = self.generation();
+            if g != ubx::Gen::Unknown {
+                return g;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.generation()
+    }
+
     pub fn is_direct(&self) -> bool {
         matches!(self.conn, Conn::Direct { .. })
     }
@@ -136,15 +154,33 @@ impl Link {
     }
 
     pub fn poll_config(&self) {
-        for id in [ubx::CFG_NAV5, ubx::CFG_NAVX5, ubx::CFG_GNSS, ubx::CFG_SBAS, ubx::CFG_RATE] {
-            self.send(&ubx::poll(ubx::CLS_CFG, id), "poll", false);
-            std::thread::sleep(Duration::from_millis(60));
+        let generation = match self.generation() {
+            ubx::Gen::Unknown => self.detect_gen(1500),
+            g => g,
+        };
+        if generation.uses_valset() {
+            self.send(&ubx::valget(&ubx::key::READ), "poll", false);
+        } else {
+            for id in [ubx::CFG_NAV5, ubx::CFG_NAVX5, ubx::CFG_GNSS, ubx::CFG_SBAS, ubx::CFG_RATE] {
+                self.send(&ubx::poll(ubx::CLS_CFG, id), "poll", false);
+                std::thread::sleep(Duration::from_millis(60));
+            }
         }
         self.send(&ubx::poll(ubx::CLS_MON, ubx::MON_VER), "poll", false);
     }
 
     /// Demana al receptor l'almanac, les efemèrides i les dades HUI que té.
     pub fn poll_aid(&self) {
+        if self.generation().uses_mga() {
+            // M8/M10: no hi ha consulta d'almanac; es bolca la base de dades de navegació
+            {
+                let mut st = self.state.lock().unwrap();
+                st.dbd.clear();
+                st.dbd_collect = true;
+            }
+            self.send(&ubx::poll(ubx::CLS_MGA, ubx::MGA_DBD), "poll", false);
+            return;
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.rx_alm.clear();
@@ -200,12 +236,30 @@ impl Link {
                         st.log(Level::Ok, format!("Port obert en mode directe: {p} ({baud} bps)"));
                     }
                     (self.notify)();
-                    // activa els missatges que necessitem (gpsd ho feia per nosaltres)
-                    for (c, i) in [(ubx::CLS_NAV, ubx::NAV_PVT), (ubx::CLS_NAV, ubx::NAV_DOP), (ubx::CLS_NAV, ubx::NAV_SVINFO)] {
-                        self.send(&ubx::cfg_msg(c, i, 1), &format!("Activar {}", ubx::name(c, i)), true);
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    // detecta la generació i activa els missatges necessaris (gpsd ho feia per nosaltres)
+                    let reader_port = port.try_clone();
                     let mut parser = ubx::Parser::default();
+                    if let Ok(mut rp) = reader_port {
+                        // llegeix en paral·lel mentre s'espera la resposta de MON-VER
+                        let l = self.clone();
+                        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let stop2 = stop.clone();
+                        let h = std::thread::spawn(move || {
+                            let mut pr = ubx::Parser::default();
+                            let mut b = [0u8; 4096];
+                            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                                if let Ok(n) = rp.read(&mut b) {
+                                    for m in pr.push(&b[..n]) {
+                                        l.handle_ubx(&m);
+                                    }
+                                }
+                            }
+                        });
+                        let generation = self.detect_gen(2000);
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = h.join();
+                        self.enable_direct_output(generation);
+                    }
                     let mut buf = [0u8; 4096];
                     loop {
                         match port.read(&mut buf) {
@@ -227,6 +281,9 @@ impl Link {
                     *self.writer.lock().unwrap() = None;
                     let mut st = self.state.lock().unwrap();
                     st.device = None;
+                    st.generation = ubx::Gen::Unknown;
+                    st.has_nav_sat = false;
+                    st.valcfg.clear();
                     st.json_connected = false;
                     st.raw_connected = false;
                 }
@@ -284,30 +341,58 @@ impl Link {
         st.apply_fix(fix);
     }
 
-    fn sats_from_svinfo(sv: &[ubx::SvInfo]) -> Vec<Sat> {
+    /// Activa la sortida de NAV-PVT, NAV-DOP i la llista de satèl·lits segons la generació.
+    fn enable_direct_output(&self, generation: ubx::Gen) {
+        let st_log = |t: String| self.state.lock().unwrap().log(Level::Info, t);
+        st_log(format!("Receptor detectat: {}", generation.label()));
+        match generation {
+            ubx::Gen::M10 => {
+                use ubx::key::*;
+                // UART1 (mòduls M10 amb adaptador USB-sèrie) i USB (si el xip en té)
+                self.send(
+                    &ubx::valset(&[(MSGOUT_NAV_PVT_UART1, 1), (MSGOUT_NAV_DOP_UART1, 1), (MSGOUT_NAV_SAT_UART1, 1)]),
+                    "Activar sortida NAV (UART1)",
+                    true,
+                );
+                std::thread::sleep(Duration::from_millis(60));
+                self.send(
+                    &ubx::valset(&[(MSGOUT_NAV_PVT_USB, 1), (MSGOUT_NAV_DOP_USB, 1), (MSGOUT_NAV_SAT_USB, 1)]),
+                    "poll",
+                    false,
+                );
+            }
+            g => {
+                let list: &[(u8, u8)] = match g {
+                    ubx::Gen::G7 => &[(ubx::CLS_NAV, ubx::NAV_PVT), (ubx::CLS_NAV, ubx::NAV_DOP), (ubx::CLS_NAV, ubx::NAV_SVINFO)],
+                    ubx::Gen::M8 => &[(ubx::CLS_NAV, ubx::NAV_PVT), (ubx::CLS_NAV, ubx::NAV_DOP), (ubx::CLS_NAV, ubx::NAV_SAT)],
+                    _ => &[
+                        (ubx::CLS_NAV, ubx::NAV_PVT),
+                        (ubx::CLS_NAV, ubx::NAV_DOP),
+                        (ubx::CLS_NAV, ubx::NAV_SVINFO),
+                        (ubx::CLS_NAV, ubx::NAV_SAT),
+                    ],
+                };
+                for &(c, i) in list {
+                    self.send(&ubx::cfg_msg(c, i, 1), &format!("Activar {}", ubx::name(c, i)), true);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn sats_from_status(sv: &[ubx::SvStatus]) -> Vec<Sat> {
         sv.iter()
             .filter(|s| s.svid > 0)
-            .map(|s| {
-                let id = s.svid as u32;
-                let (gnss, svid) = match id {
-                    1..=32 => (0, id),
-                    65..=96 => (6, id - 64),
-                    120..=158 => (1, id),
-                    193..=197 => (5, id - 192),
-                    _ => (255, id),
-                };
-                let orbit = s.flags & 0x04 != 0;
-                Sat {
-                    gnss,
-                    svid,
-                    prn: id as i32,
-                    az: orbit.then_some(s.azim as f64),
-                    el: orbit.then_some(s.elev as f64),
-                    ss: s.cno as f64,
-                    used: s.flags & 0x01 != 0,
-                    health: if s.flags & 0x10 != 0 { 2 } else if orbit { 1 } else { 0 },
-                    qual: s.quality,
-                }
+            .map(|s| Sat {
+                gnss: s.gnss,
+                svid: s.svid,
+                prn: s.svid as i32,
+                az: s.azim.map(|a| a as f64),
+                el: s.elev.map(|e| e as f64),
+                ss: s.cno as f64,
+                used: s.used,
+                health: if s.unhealthy { 2 } else if s.elev.is_some() { 1 } else { 0 },
+                qual: s.quality,
             })
             .collect()
     }
@@ -392,7 +477,8 @@ impl Link {
             }
             had_device = has_dev;
             if has_dev {
-                self.send(&ubx::poll(ubx::CLS_MON, ubx::MON_HW), "poll", false);
+                let id = if self.generation().uses_valset() { ubx::MON_RF } else { ubx::MON_HW };
+                self.send(&ubx::poll(ubx::CLS_MON, id), "poll", false);
             }
             // ACK pendents caducats
             let mut st = self.state.lock().unwrap();
@@ -425,6 +511,9 @@ impl Link {
                 if v.get("activated").map(|a| a.as_f64() == Some(0.0)).unwrap_or(false) {
                     st.log(Level::Warn, format!("Dispositiu desconnectat: {}", d.path));
                     st.device = None;
+                    st.generation = ubx::Gen::Unknown;
+                    st.has_nav_sat = false;
+                    st.valcfg.clear();
                     return;
                 }
                 if !d.driver.is_empty() || st.device.is_none() {
@@ -516,10 +605,18 @@ impl Link {
                     if ok { st.aid_acks += 1 } else { st.aid_naks += 1 }
                 }
             }
-            (ubx::CLS_NAV, ubx::NAV_SVINFO) => {
-                st.svinfo = ubx::parse_svinfo(p);
+            (ubx::CLS_NAV, ubx::NAV_SVINFO) if !st.has_nav_sat => {
+                st.sv = ubx::svinfo_to_status(&ubx::parse_svinfo(p));
                 if direct {
-                    let sats = Self::sats_from_svinfo(&st.svinfo);
+                    let sats = Self::sats_from_status(&st.sv);
+                    st.apply_sats(sats);
+                }
+            }
+            (ubx::CLS_NAV, ubx::NAV_SAT) => {
+                st.has_nav_sat = true;
+                st.sv = ubx::parse_nav_sat(p);
+                if direct {
+                    let sats = Self::sats_from_status(&st.sv);
                     st.apply_sats(sats);
                 }
             }
@@ -540,8 +637,26 @@ impl Link {
                 }
             }
             (ubx::CLS_MON, ubx::MON_HW) => st.monhw = ubx::parse_monhw(p),
+            (ubx::CLS_MON, ubx::MON_RF) => st.monhw = ubx::parse_mon_rf(p),
+            (ubx::CLS_CFG, ubx::CFG_VALGET) => {
+                for (k, v) in ubx::parse_valget(p) {
+                    st.valcfg.insert(k, v);
+                }
+            }
+            (ubx::CLS_MGA, ubx::MGA_ACK) => match ubx::parse_mga_ack(p) {
+                Some(true) => st.aid_acks += 1,
+                Some(false) => st.aid_naks += 1,
+                None => {}
+            },
+            (ubx::CLS_MGA, ubx::MGA_DBD) if st.dbd_collect && !p.is_empty() => st.dbd.push(p.clone()),
             (ubx::CLS_MON, ubx::MON_VER) => {
                 st.mon_ver = ubx::parse_mon_ver(p);
+                let g = ubx::Gen::from_mon_ver(&st.mon_ver);
+                if g != st.generation && g != ubx::Gen::Unknown {
+                    st.generation = g;
+                    st.has_nav_sat = false;
+                    st.log(Level::Info, format!("Generació del receptor: {}", g.label()));
+                }
                 if direct {
                     let sub = st.mon_ver.iter().take(2).cloned().collect::<Vec<_>>().join(",");
                     if let Some(d) = st.device.as_mut() {

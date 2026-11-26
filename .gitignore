@@ -1,3 +1,5 @@
 target/
-# configuració local de compilació (fora de Nextcloud)
+# configuració local de compilació
 .cargo/
+# AppImage generat per packaging/build-appimage.sh
+dist/

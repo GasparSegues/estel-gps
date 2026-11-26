@@ -45,6 +45,8 @@ fn main() -> eframe::Result {
                 s.device.as_ref().map(|d| d.path.rsplit('/').next().unwrap_or("").to_string()),
                 s.mon_ver.first(), s.monhw.as_ref().map(|h| h.agc)
             );
+            println!("  generació={:?} sv={} navsat={}", s.generation, s.sv.len(), s.has_nav_sat
+            );
         }
         return Ok(());
     }
