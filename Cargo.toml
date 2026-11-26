@@ -1,0 +1,25 @@
+[package]
+name = "estel-gps"
+version = "0.1.0"
+edition = "2024"
+description = "Estel GPS — monitor GNSS i assistent AGPS per a receptors u-blox (gpsd o port sèrie directe)"
+license = "MIT"
+readme = "README.md"
+keywords = ["gps", "gnss", "ublox", "agps", "gpsd"]
+categories = ["science::geo"]
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.37"
+egui_plot = "0.38"
+walkers = "0.66"
+ureq = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+serialport = { version = "4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

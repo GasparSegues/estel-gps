@@ -1,0 +1,3 @@
+target/
+# configuració local de compilació (fora de Nextcloud)
+.cargo/
